@@ -27,8 +27,8 @@ struct FrameSlot {
 FrameSlot slots[SLOT_COUNT];
 
 bool ready = false;
-bool ign = true;
-bool baseTx = true;
+bool ign = false;
+bool baseTx = false;
 bool monitorRx = false;
 
 bool speedEnabled = false;
@@ -112,8 +112,53 @@ void serviceCameraLed() {
 // CAN CORE
 // ========================================
 
+// MCP_CAN::abortTX sets CANCTRL.ABAT but does not clear it (v1.5.1).
+// Use the same SPI bus and CS as the shield, outside library transactions.
+byte canRegister(byte address) {
+  SPI.beginTransaction(SPISettings(10000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(9, LOW);
+  SPI.transfer(0x03); SPI.transfer(address);
+  byte value = SPI.transfer(0);
+  digitalWrite(9, HIGH);
+  SPI.endTransaction();
+  return value;
+}
+
+void clearAbortBit() {
+  SPI.beginTransaction(SPISettings(10000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(9, LOW);
+  SPI.transfer(0x05); SPI.transfer(0x0F);
+  SPI.transfer(0x10); SPI.transfer(0);
+  digitalWrite(9, HIGH);
+  SPI.endTransaction();
+}
+
+bool abortPending() {
+  CAN.abortTX();
+  unsigned long start = millis();
+  while ((canRegister(0x30) | canRegister(0x40) | canRegister(0x50)) & 0x08) {
+    if (millis() - start >= 20) return false;
+  }
+  clearAbortBit();
+  return (canRegister(0x0F) & 0x10) == 0;
+}
+
+bool initCan() {
+  if (CAN.begin(MCP_ANY, CAN_100KBPS, MCP_16MHZ) != CAN_OK) return false;
+  if (CAN.setMode(MCP_NORMAL) != CAN_OK) return false;
+  return CAN.enOneShotTX() == CAN_OK;
+}
+
 byte transmit(uint16_t id, byte len, byte *data) {
+  if (!ready || (canRegister(0x0F) & 0x10)) {
+    txFail++;
+    return CAN_FAIL;
+  }
+  byte before = CAN.errorCountTX();
   byte r = CAN.sendMsgBuf(id, 0, len, data);
+  // One-shot completion alone is not proof of ACK.
+  if (r == CAN_OK && (CAN.errorCountTX() > before || (CAN.getError() & 0x20)))
+    r = CAN_FAIL;
   if (r == CAN_OK) txOK++;
   else txFail++;
   return r;
@@ -530,6 +575,10 @@ void sendCC(uint16_t id, bool on) {
 // ========================================
 
 void normalProfile() {
+  if (!ready || (canRegister(0x0F) & 0x10) || (CAN.getError() & 0x20)) {
+    Serial.println(F("ERR CAN NOT READY; USE CANRESET"));
+    return;
+  }
   clearSlots();
 
   ign = true;
@@ -602,8 +651,8 @@ void result(bool ok) {
 }
 
 void help() {
-  Serial.println(F("=== E90 SERIAL LAB v0.4.2 ==="));
-  Serial.println(F("HELP | STATUS | NORMAL | STOP"));
+  Serial.println(F("=== E90 SERIAL LAB v0.4.3 ==="));
+  Serial.println(F("HELP | STATUS | NORMAL | STOP | CANRESET | CLOCKOFF"));
   Serial.println(F("IGN 0/1 | RPM 0..6000"));
   Serial.println(F("SPEED 0..260/OFF"));
   Serial.println(F("FUEL 0..100/OFF"));
@@ -627,6 +676,7 @@ void help() {
 
 void status() {
   Serial.print(F("READY=")); Serial.print(ready);
+  Serial.print(F(" FW=0.4.3"));
   Serial.print(F(" IGN=")); Serial.print(ign);
   Serial.print(F(" BASE_TX=")); Serial.print(baseTx);
   Serial.print(F(" RPM=")); Serial.print(rpm);
@@ -653,6 +703,12 @@ void status() {
     Serial.print(CAN.errorCountTX());
     Serial.print(F(" REC="));
     Serial.print(CAN.errorCountRX());
+    Serial.print(F(" EFLG=")); hexByte(CAN.getError());
+    Serial.print(F(" CANCTRL=")); hexByte(canRegister(0x0F));
+    Serial.print(F(" CANSTAT=")); hexByte(canRegister(0x0E));
+    Serial.print(F(" TXB0=")); hexByte(canRegister(0x30));
+    Serial.print(F(" TXB1=")); hexByte(canRegister(0x40));
+    Serial.print(F(" TXB2=")); hexByte(canRegister(0x50));
   }
 
   Serial.println();
@@ -678,7 +734,7 @@ void listFrames() {
   }
 }
 
-void stopAll() {
+void stopOutputs() {
   setCameraLed(false, 0);
   clearSlots();
 
@@ -698,8 +754,16 @@ void stopAll() {
   engineRunning = false;
   gearEnabled = false;
 
-  if (ready) CAN.abortTX();
+  clockEnabled = false;
+}
 
+void stopAll() {
+  stopOutputs();
+  if (ready && !abortPending()) {
+    ready = false;
+    Serial.println(F("ERR CAN ABORT; USE CANRESET"));
+    return;
+  }
   Serial.println(F("OK STOP"));
 }
 
@@ -769,6 +833,19 @@ void command(char *s) {
 
   if (!strcmp(cmd, "STOP")) {
     stopAll();
+    return;
+  }
+
+  if (!strcmp(cmd, "CANRESET")) {
+    stopOutputs();
+    ready = initCan();
+    Serial.println(ready ? F("OK CANRESET") : F("ERR CANRESET"));
+    return;
+  }
+
+  if (!strcmp(cmd, "CLOCKOFF")) {
+    clockEnabled = false;
+    result(true);
     return;
   }
 
@@ -1234,15 +1311,7 @@ void setup() {
   Serial.begin(115200);
   delay(2000);
 
-  ready = CAN.begin(
-    MCP_ANY, CAN_100KBPS, MCP_16MHZ
-  ) == CAN_OK;
-
-  if (ready)
-    ready = CAN.setMode(MCP_NORMAL) == CAN_OK;
-
-  if (ready)
-    CAN.enOneShotTX();
+  ready = initCan();
 
   lastRPM = millis() - 20;
   last100 = millis() - 100;
