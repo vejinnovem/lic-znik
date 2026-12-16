@@ -20,6 +20,38 @@ class CameraLabTests(unittest.TestCase):
             self.assertEqual(len(lab.history()),2)
             self.assertEqual(lab.history(1)[0]['id'],'20261216-110500-12345678')
 
+    def test_session_journal(self):
+        with tempfile.TemporaryDirectory() as d:
+            lab=CameraLab(d)
+            session='a'*32
+            folder=lab.run_folder(session)
+            good=dict(id='20261216-110500-12345678',state='Done',session=session,images_saved=True)
+            bad=dict(id='20261216-110501-12345678',state='Error',session=session,images_saved=False)
+            lab.append_result(good)
+            lab.append_result(bad)
+            (folder/(good['id']+'-heat.png')).write_bytes(b'test')
+            self.assertEqual(len(list(pathlib.Path(d).iterdir())),1)
+            self.assertEqual(len((folder/'results.jsonl').read_text().splitlines()),2)
+            self.assertEqual(lab.history(),[good])
+            self.assertEqual(lab.image(good['id'],'heat'),b'test')
+
+    def test_falling_edge_with_exposure_drift(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        base=np.full((100,100,3),60,dtype=np.uint8)
+        cap=PeakCapture(base,{'led':[0,0,.1,.1],'rpm':[.1,.1,.8,.8]},60,20,10)
+        lit=base.copy();lit[:10,:10]=160
+        cap.observe(lit,11)
+        cap.mark_off()
+        drift=base.copy();drift[:10,:10]=80
+        cap.observe(drift,12)
+        self.assertIsNone(cap.state()[1])
+        cap.observe(drift,12.1)
+        self.assertIsNotNone(cap.state()[1])
+        self.assertEqual(cap.diagnostics()['fall_min'],80)
+
     def test_quiet_verification(self):
         a='READY=1 BASE_TX=0 TX_OK=10 TX_FAIL=2'
         self.assertTrue(CameraLab.quiet_verified(a,a))
@@ -80,7 +112,7 @@ class CameraLabTests(unittest.TestCase):
         transient=lit.copy();transient[40:50,40:50]=255
         cap.observe(transient,11.1)
         cap.observe(lit,11.2)  # Returns to baseline.
-        cap.mark_off();cap.observe(base,11.3)
+        cap.mark_off();cap.observe(base,11.3);cap.observe(base,11.4)
         peak,scores,region_peaks,frames,lag,bright,offset,exposure,heat=cap.result()
         self.assertEqual(frames,3)
         self.assertEqual(lag,1000)
@@ -102,7 +134,7 @@ class CameraLabTests(unittest.TestCase):
             frame=base.copy();frame[:10,:10]=255
             frame[20:25,20+i*10:25+i*10]=255
             cap.observe(frame,11+i*.1)
-        cap.mark_off();cap.observe(base,12)
+        cap.mark_off();cap.observe(base,12);cap.observe(base,12.1)
         _,scores,_,_,_,_,_,exposure,_=cap.result()
         self.assertGreater(exposure['rpm'],scores['rpm']['changed_pct'])
 
