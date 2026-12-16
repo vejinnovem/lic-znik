@@ -243,7 +243,7 @@ class CameraLab:
             if self.cancel.wait(max(.5,quiet)): raise ValueError('Cancelled.')
             check=bridge.lab_exchange('STATUS',self.cancel)
             a=dict(re.findall(r'(\w+)=([^ ]+)',status)); z=dict(re.findall(r'(\w+)=([^ ]+)',check))
-            if a.get('BASE_TX')!='0' or z.get('BASE_TX')!='0' or a.get('TX_OK')!=z.get('TX_OK') or a.get('TX_FAIL')!=z.get('TX_FAIL'):
+            if a.get('BASE_TX')!='0' or z.get('BASE_TX')!='0' or not all(k in a and k in z for k in ('TX_OK','TX_FAIL')) or a['TX_OK']!=z['TX_OK'] or a['TX_FAIL']!=z['TX_FAIL']:
                 raise ValueError('Background CAN not quiet; check firmware and power.')
             with self.lock: self.sweep['quiet_verified']=True
             for cmd in commands:
@@ -301,7 +301,7 @@ class CameraLab:
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
             if cmd!='CALIBRATE' and 'READY=1' not in status: raise ValueError('CAN not ready.')
             fields=dict(re.findall(r'(\w+)=([^ ]+)',status))
-            if cmd.startswith('RPM ') and fields.get('BASE_TX')!='1': raise ValueError('RPM reference test needs E90 reference mode (NORMAL).')
+            if cmd.startswith(('RPM ','HIGHBEAM ')) and fields.get('BASE_TX')!='1': raise ValueError('Known E90 reference test needs E90 reference mode (NORMAL).')
             if cmd.startswith('RPM '): restore='RPM '+fields['RPM']
             if cmd.startswith('HIGHBEAM '): restore='HIGHBEAM '+str(int(bool(int(fields['LIGHTS'],16)&2)))
             bridge.lab_exchange('CAMLED 0',self.cancel)
