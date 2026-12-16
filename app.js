@@ -43,3 +43,55 @@ $('beamStart').onclick=()=>{if(!$('beamPort').reportValidity())return; if(confir
 async function applyRPM(mode){if(!$('sourceRPM').reportValidity())return;await action('rpm-mode',{mode,source_max:Number($('sourceRPM').value)});await poll();}
 $('rpmMode').onclick=()=>applyRPM(state.settings?.rpm_mode==='scaled'?'direct':'scaled');
 $('rpmApply').onclick=()=>applyRPM(state.settings?.rpm_mode||'direct');
+
+// Local-only setup and maintenance. Wait for a new server instance, then reload this tab.
+let maintenanceInfo=null, maintenanceBusy=false, integrationBusy=false;
+async function maintenanceFetch(path,body,timeout=45000){
+  const ctrl=new AbortController(), timer=setTimeout(()=>ctrl.abort(),timeout);
+  try{
+    const r=await fetch('/api/'+path,{cache:'no-store',signal:ctrl.signal,...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Licznik-Token':maintenanceInfo?.token||''},body:JSON.stringify(body)})});
+    const j=await r.json(); if(!r.ok){const e=Error(j.error||r.status);e.httpStatus=r.status;throw e;} return j;
+  }finally{clearTimeout(timer);}
+}
+function maintenanceButtons(){
+  $('checkUpdate').disabled=maintenanceBusy||integrationBusy||!maintenanceInfo;
+  $('updateApp').disabled=maintenanceBusy||integrationBusy||!maintenanceInfo?.managed;
+  $('restartApp').disabled=maintenanceBusy||integrationBusy||!maintenanceInfo?.managed;
+  $('installGame').disabled=maintenanceBusy||integrationBusy||!maintenanceInfo;
+  $('detectGame').disabled=maintenanceBusy||integrationBusy;
+}
+async function getMaintenance(){
+  try{maintenanceInfo=await maintenanceFetch('maintenance');$('appVersion').textContent=maintenanceInfo.version;
+    $('maintenanceResult').textContent=maintenanceInfo.last?(maintenanceInfo.last.ok?'':'FAILED: ')+maintenanceInfo.last.message:maintenanceInfo.managed?'Ready. Check for updates or restart the server.':'Start via START.bat to enable restart and update.';
+  }catch(e){$('maintenanceResult').textContent='Maintenance unavailable: '+e.message;}
+  maintenanceButtons();
+}
+function showIntegration(info){$('gameFolder').value=info.folder;$('installState').textContent=info.state.toUpperCase();$('installState').className='tag '+(info.state==='installed'?'good':'');}
+async function detectIntegration(){
+  integrationBusy=true;maintenanceButtons();
+  try{showIntegration(await maintenanceFetch('integrations/beamng'));$('installResult').textContent='Detected folder shown above. Edit it if needed.';}catch(e){$('installResult').textContent=e.message;}finally{integrationBusy=false;maintenanceButtons();}
+}
+$('detectGame').onclick=detectIntegration;
+$('installGame').onclick=async()=>{
+  if(maintenanceBusy||integrationBusy)return;integrationBusy=true;maintenanceButtons();
+  try{const j=await maintenanceFetch('integrations/beamng/install',{folder:$('gameFolder').value.trim()||null});showIntegration(j);$('installResult').textContent=j.message;}catch(e){$('installResult').textContent='Installation failed: '+e.message;}finally{integrationBusy=false;maintenanceButtons();}
+};
+$('checkUpdate').onclick=async()=>{
+  if(maintenanceBusy)return;maintenanceBusy=true;maintenanceButtons();$('maintenanceResult').textContent='Checking GitHub...';
+  try{const j=await maintenanceFetch('maintenance/check',{});$('maintenanceResult').textContent=j.available?`Update available: ${j.remote} (${j.revision}). Installed: ${j.current}.`:`Up to date: ${j.current} (${j.revision}).`;}catch(e){$('maintenanceResult').textContent='Check failed: '+e.message;}finally{maintenanceBusy=false;maintenanceButtons();}
+};
+async function restartOrUpdate(op){
+  if(maintenanceBusy||integrationBusy||!maintenanceInfo?.managed)return;
+  if(!confirm(op==='update'?'Update from GitHub and restart? Telemetry will stop briefly.':'Restart the server? Telemetry will stop briefly.'))return;
+  maintenanceBusy=true;maintenanceButtons();const previous=maintenanceInfo.instance;
+  $('maintenanceResult').textContent=op==='update'?'Updating and restarting...':'Restarting...';
+  try{await maintenanceFetch('maintenance/'+op,{},10000);}catch(e){
+    // The response can be lost when the old server closes. Probe before declaring failure.
+    if(e.httpStatus){$('maintenanceResult').textContent=e.message;maintenanceBusy=false;maintenanceButtons();return;}
+  }
+  const deadline=Date.now()+240000;
+  while(Date.now()<deadline){await sleep(1000);try{const current=await maintenanceFetch('maintenance',undefined,2000);if(current.instance!==previous){location.reload();return;}}catch{}}
+  $('maintenanceResult').textContent='Server did not return. Check the START.bat console, then refresh this page.';maintenanceBusy=false;maintenanceButtons();
+}
+$('updateApp').onclick=()=>restartOrUpdate('update');$('restartApp').onclick=()=>restartOrUpdate('restart');
+getMaintenance();detectIntegration();

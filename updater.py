@@ -45,10 +45,10 @@ def verified_files(raw,tree_doc):
     if result.keys()!=entries.keys() or not {'VERSION','server.py','START.bat','updater.py'}.issubset(result): raise ValueError('Incomplete update.')
     return result
 
-def ensure_stopped():
+def ensure_stopped(port=8765):
     with socket.socket() as s:
         s.settimeout(.3)
-        if s.connect_ex(('127.0.0.1',8765))==0: raise ValueError('Close lic-znik before updating.')
+        if s.connect_ex(('127.0.0.1',port))==0: raise ValueError('Close lic-znik before updating.')
 
 def install(files,sha,root=ROOT,config=CONFIG):
     root=pathlib.Path(root); backup=pathlib.Path(config)/'updates'/str(time.time_ns()); changed=[]
@@ -77,14 +77,14 @@ def install(files,sha,root=ROOT,config=CONFIG):
     return len(changed),backup
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--check',action='store_true'); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('--check',action='store_true'); p.add_argument('--port',type=int,default=8765); a=p.parse_args()
     try:
         sha,tree=remote()
         if MARKER.is_file() and MARKER.read_text(encoding='ascii').strip()==sha:
             print('lic-znik: up to date ('+sha[:8]+').'); return 0
         print('Available repository revision:',sha[:8])
         if a.check: return 0
-        ensure_stopped()
+        ensure_stopped(a.port)
         if (ROOT/'.git').exists():
             def git(*args): return subprocess.check_output(['git','-C',str(ROOT),*args],text=True).strip()
             origin=git('remote','get-url','origin')

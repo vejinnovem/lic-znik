@@ -22,5 +22,5 @@ if errorlevel 1 (
   )
 )
 %PY% setup_tool.py beamng --auto
-%PY% server.py
+%PY% launcher.py
 pause

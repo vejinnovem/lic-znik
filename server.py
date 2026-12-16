@@ -1,5 +1,6 @@
 """E90 Control — local HTTP/serial bridge, firmware v0.4."""
-import argparse, collections, datetime, json, os, pathlib, re, threading, time, webbrowser
+import argparse, collections, datetime, json, os, pathlib, re, threading, time, webbrowser, hmac, sys
+import management as M
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from beamng import OutGauge, ABS_CC_ID
@@ -46,6 +47,7 @@ class Bridge:
         self.demo = None
         self.last_rx = 0
         self.running = True
+        self.maintenance = False
         self.beam = OutGauge()
         self.settings = load_settings()
         self.beam.rpm_mode=self.settings['rpm_mode']; self.beam.source_rpm_max=self.settings['source_rpm_max']
@@ -116,6 +118,18 @@ class Bridge:
             self.port = None; self.mock = False; self.name = ''
             self.status.clear(); self.frames.clear(); self.buf.clear(); self.last_rx = 0
             self.log('SYS', 'Disconnected. Arduino may continue transmitting the last state.')
+
+    def maintenance_disconnect(self):
+        with self.lock:
+            self.running = False
+            cmds = self.beam.reset_commands()
+            cmds += [c for c in self.queue if re.fullmatch(r'CC [0-9]+ 0', c)]
+            if self.port:
+                try:
+                    self.port.write(('\n'.join(dict.fromkeys(cmds))+'\n').encode('ascii'))
+                    self.port.flush()
+                except Exception as e: self.log('ERR', 'Could not reset cluster before restart: '+str(e))
+            self.disconnect()
 
     def connect(self, name, normal=True, sync=True):
         with self.lock:
@@ -251,7 +265,7 @@ class Bridge:
     def worker(self):
         while self.running:
             with self.lock:
-                if self.connected():
+                if self.connected() and not self.maintenance:
                     try:
                         now=time.monotonic()
                         if self.port:
@@ -309,6 +323,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(): return self.respond({'error':'Local only'},403)
         from urllib.parse import urlparse,parse_qs
         u=urlparse(self.path)
+        if u.path=='/api/maintenance': return self.respond(M.status())
+        if u.path=='/api/integrations/beamng':
+            try: return self.respond(M.beamng_status())
+            except (OSError, ValueError) as e: return self.respond({'error':str(e)},400)
         if u.path=='/api/state':
             try: after=int(parse_qs(u.query).get('after',['0'])[0])
             except ValueError: after=0
@@ -326,26 +344,50 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=16000 or not self.headers.get('Content-Type','').startswith('application/json'): raise ValueError('JSON required.')
             j=json.loads(self.rfile.read(n)); path=self.path
-            if path=='/api/connect': B.connect_and_start(j['port'],j.get('udp_port'),j.get('rpm_max'))
-            elif path=='/api/disconnect': B.disconnect()
-            elif path=='/api/commands': B.enqueue(j['commands'])
-            elif path=='/api/sync': B.enqueue(B.clock_commands(),cancel=False)
-            elif path=='/api/beam/start': B.start_beam(int(j.get('port',B.settings['udp_port'])),int(j.get('rpm_max',B.settings['rpm_max'])))
-            elif path=='/api/beam/stop': B.stop_beam()
-            elif path=='/api/rpm-mode': B.set_rpm_mode(j['mode'],j['source_max'])
-            elif path=='/api/demo': B.start_demo()
-            elif path=='/api/demo/stop':
-                with B.lock: B.cancel_demo()
-            else: return self.respond({'error':'Not found'},404)
-            return self.respond({'ok':True,'queued':len(B.queue)})
+            if path.startswith('/api/maintenance/') or path=='/api/integrations/beamng/install':
+                if self.headers.get('Origin') != 'http://'+self.headers['Host'] or not hmac.compare_digest(self.headers.get('X-Licznik-Token',''), M.TOKEN):
+                    return self.respond({'error':'Invalid maintenance token or origin.'},403)
+                if not M.LOCK.acquire(blocking=False): return self.respond({'error':'Another maintenance operation is running.'},409)
+                try:
+                    if B.maintenance: return self.respond({'error':'Server is restarting.'},409)
+                    if path=='/api/maintenance/check': return self.respond(M.check_update())
+                    if path=='/api/integrations/beamng/install': return self.respond(M.install_integration(j.get('folder')))
+                    if path in ('/api/maintenance/restart','/api/maintenance/update'):
+                        if M.STATE is None: raise ValueError('Start via START.bat to enable web restart and update.')
+                        with B.lock:
+                            B.maintenance=True
+                            self.server.exit_code=76 if path.endswith('/update') else 75
+                        try: return self.respond({'ok':True,'instance':M.INSTANCE},202)
+                        finally: threading.Thread(target=self.server.shutdown,daemon=True).start()
+                    return self.respond({'error':'Not found'},404)
+                finally: M.LOCK.release()
+            with B.lock:
+                if B.maintenance: return self.respond({'error':'Server is restarting.'},409)
+                if path=='/api/connect': B.connect_and_start(j['port'],j.get('udp_port'),j.get('rpm_max'))
+                elif path=='/api/disconnect': B.disconnect()
+                elif path=='/api/commands': B.enqueue(j['commands'])
+                elif path=='/api/sync': B.enqueue(B.clock_commands(),cancel=False)
+                elif path=='/api/beam/start': B.start_beam(int(j.get('port',B.settings['udp_port'])),int(j.get('rpm_max',B.settings['rpm_max'])))
+                elif path=='/api/beam/stop': B.stop_beam()
+                elif path=='/api/rpm-mode': B.set_rpm_mode(j['mode'],j['source_max'])
+                elif path=='/api/demo': B.start_demo()
+                elif path=='/api/demo/stop':
+                    with B.lock: B.cancel_demo()
+                else: return self.respond({'error':'Not found'},404)
+                return self.respond({'ok':True,'queued':len(B.queue)})
         except Exception as e: return self.respond({'error':str(e)},400)
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument('--port',type=int,default=8765); p.add_argument('--no-browser',action='store_true'); a=p.parse_args()
     http=ThreadingHTTPServer(('127.0.0.1',a.port),Handler); url=f'http://127.0.0.1:{a.port}/'; print('lic-znik: '+url,flush=True)
+    http.exit_code=0
     B.auto_start()
     if not a.no_browser: threading.Timer(.5,lambda:webbrowser.open(url)).start()
     try: http.serve_forever()
     except KeyboardInterrupt: pass
-    finally: B.disconnect(); B.running=False; http.server_close()
-if __name__=='__main__': main()
+    finally:
+        if B.maintenance: B.maintenance_disconnect()
+        else: B.running=False; B.disconnect()
+        http.server_close()
+    return http.exit_code
+if __name__=='__main__': sys.exit(main())
