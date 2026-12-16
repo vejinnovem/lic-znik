@@ -440,6 +440,7 @@ class CameraLab:
             with self.lock: self.sweep['can_preflight_before']=a; self.sweep['can_preflight_after']=z
             if profile:
                 if z.get('BASE_TX')!='1' or z.get('IGN')!='1' or int(z.get('TX_OK','0'))<=int(a.get('TX_OK','0')):
+                    health_failed=True
                     raise ValueError('E90 background not active; check firmware and power.')
                 with self.lock: self.sweep['profile_verified']=True
             else:
@@ -463,7 +464,7 @@ class CameraLab:
                 warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}))
                 if warning:
                     with self.lock: self.sweep['can_warning']=warning
-                    if not controls_only and not self.cancel.is_set(): health_failed=True
+                    if not controls_only: health_failed=True
                 if result.get('state')!='Done':
                     with self.lock: self.sweep['failed_command']=cmd; self.sweep['failed_result']=result
                     final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
@@ -540,6 +541,9 @@ class CameraLab:
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
             if cmd!='CALIBRATE' and 'READY=1' not in status: raise ValueError('CAN not ready.')
             fields=dict(re.findall(r'(\w+)=([^ ]+)',status))
+            if session is not None and cmd!='CALIBRATE':
+                warning=self.can_health(fields)
+                if warning: raise ValueError('CAN before test: '+warning)
             if cmd.startswith(('RPM ','HIGHBEAM ')) and fields.get('BASE_TX')!='1': raise ValueError('Known E90 reference test needs E90 reference mode (NORMAL).')
             if cmd.startswith('RPM '): restore='RPM '+fields['RPM']
             if cmd.startswith('HIGHBEAM '): restore='HIGHBEAM '+str(int(bool(int(fields['LIGHTS'],16)&2)))
