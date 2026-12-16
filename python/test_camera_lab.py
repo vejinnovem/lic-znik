@@ -90,6 +90,45 @@ class CameraLabTests(unittest.TestCase):
         self.assertTrue(CameraLab.can_health(dict(fail,EFLG='20'),True))
         self.assertTrue(CameraLab.can_health(dict(fail,REC='1'),True))
 
+    def test_analysis_queue_is_bounded(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            lab=CameraLab(d)
+            cap=SimpleNamespace(input_frames=0,dropped_frames=0)
+            lab.analysis_queue_limit=2
+            with lab.condition:
+                for i in range(5): lab.offer_analysis(cap,i,i)
+            self.assertEqual(cap.input_frames,5)
+            self.assertEqual(cap.dropped_frames,3)
+            self.assertEqual(lab.analysis_dropped,3)
+            self.assertEqual([x[1] for x in lab.analysis_queue],[3,4])
+
+    def test_optimized_difference(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        rng=np.random.default_rng(42)
+        a=rng.integers(0,256,(50,60,3),dtype=np.uint8)
+        b=rng.integers(0,256,(50,60,3),dtype=np.uint8)
+        expected=cv2.absdiff(a,b).max(axis=2)
+        actual=CameraLab.max_diff(a,b)
+        self.assertTrue(np.array_equal(actual,expected))
+        self.assertEqual(CameraLab.changed_pct(actual),round(float((expected>=25).mean()*100),2))
+
+    def test_partial_capture(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        base=np.zeros((100,100,3),dtype=np.uint8)
+        cap=PeakCapture(base,{'led':[0,0,.1,.1],'rpm':[.1,.1,.8,.8]},0,20,10)
+        lit=base.copy();lit[:10,:10]=255;lit[30:45,30:45]=255
+        cap.observe(lit,11);cap.seal()
+        cap.observe(base,12)
+        with self.assertRaises(ValueError): cap.result()
+        self.assertGreater(cap.result(allow_partial=True)[7]['rpm'],1)
+
     def test_pulse_capture(self):
         try:
             import cv2
