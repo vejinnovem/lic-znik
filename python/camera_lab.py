@@ -19,6 +19,10 @@ class PeakCapture:
         self.led_edges=[]
         self.observed_on=False
         self.frame_observations=[]
+        self.previous_frame=None
+        self.change_events=[]
+        self.event_images=[]
+        self.event_threshold=0
         self.led_on=None
         self.led_peak=None
         self.led_last=None
@@ -90,7 +94,20 @@ class PeakCapture:
                      max((v['mean'] for v in scores.values()),default=0))
                 self.frames+=1
                 if self.pulse_mode:
-                    self.frame_observations.append(dict(offset_ms=round((stamp-self.rise)*1000),led=self.observed_on,changed_pct=key[0]))
+                    offset=round((stamp-self.rise)*1000)
+                    event_pct=0.0
+                    if self.previous_frame is not None:
+                        delta=cv2.absdiff(self.previous_frame,frame).max(axis=2)
+                        delta[self.mask==0]=0
+                        event_pct=max((round(float((CameraLab.crop(delta,box)>=25).mean()*100),2) for name,box in self.regions.items() if name!='led'),default=0)
+                    self.frame_observations.append(dict(offset_ms=offset,led=self.observed_on,changed_pct=key[0],step_change_pct=event_pct))
+                    if self.event_threshold>0 and event_pct>=self.event_threshold:
+                        event=dict(offset_ms=offset,change_pct=event_pct)
+                        if len(self.event_images)<8:
+                            event['image_index']=len(self.event_images)
+                            self.event_images.append(frame.copy())
+                        self.change_events.append(event)
+                    self.previous_frame=frame
                 if key>self.best_key:
                     self.best_key=key
                     self.best=frame.copy()
@@ -111,7 +128,7 @@ class PeakCapture:
 
     def pulse_diagnostics(self):
         with self.lock:
-            return dict(led_edges=list(self.led_edges),frame_observations=list(self.frame_observations))
+            return dict(led_edges=list(self.led_edges),frame_observations=list(self.frame_observations),change_events=[dict(x) for x in self.change_events])
 
     def diagnostics(self):
         with self.lock:
@@ -660,6 +677,7 @@ class CameraLab:
             self.stage('Starting optical observation')
             start=time.monotonic()
             capture=PeakCapture(base,regions,low,threshold,start,pulse_mode)
+            capture.event_threshold=minimum if pulse_mode else 0
             with self.lock: self.capture=capture
             # The physical LED starts before the first TX. The reader scores
             # each frame continuously, even while the serial thread waits.
@@ -674,7 +692,7 @@ class CameraLab:
                 self.stage('Sending rapid block / observing all frames')
                 for i,frame_cmd in enumerate(batch):
                     if self.cancel.is_set(): raise ValueError('Cancelled.')
-                    if time.monotonic()-start>=15: raise ValueError('Rapid block time budget exceeded.')
+                    if time.monotonic()-start>=(15 if pulse_mode else 8): raise ValueError('Rapid block time budget exceeded.')
                     with self.lock:
                         if g!=self.generation or self.state!='Live' or time.monotonic()-self.when>3:
                             raise ValueError('Camera disconnected or stalled.')
@@ -763,13 +781,21 @@ class CameraLab:
             folder=self.run_folder(session)
             peak=max((d['changed_pct'] for d in scores.values()),default=0)
             exposure_peak=max(exposure.values(),default=0)
-            images_saved=session is None or max(peak,exposure_peak)>=minimum
+            images_saved=session is None or max(peak,exposure_peak)>=minimum or (pulse_mode and bool(capture.change_events))
             if images_saved:
                 for name,img in [('before',base),('after',after),('diff',diff),('heat',heat)]:
                     ok,buf=cv2.imencode('.png',img)
                     if not ok: raise ValueError('Image encoding failed.')
                     (folder/(key+'-'+name+'.png')).write_bytes(buf.tobytes())
-            result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold)
+            event_files=[]
+            if pulse_mode and images_saved:
+                for i,img in enumerate(capture.event_images):
+                    ok,buf=cv2.imencode('.jpg',img,[cv2.IMWRITE_JPEG_QUALITY,90])
+                    if not ok: raise ValueError('Event image encoding failed.')
+                    name=key+'-event-'+str(i)+'.jpg'
+                    (folder/name).write_bytes(buf.tobytes())
+                    event_files.append(name)
+            result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold,event_files=event_files)
             result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-exposure',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks,region_exposure_pct=exposure,exposure_changed_pct=exposure_peak,heat_saved=images_saved)
         except Exception as e:
             result=dict(state='Error',id=key,error=str(e),command=cmd,session=session,reply=reply,sent=sent,images_saved=False,repeat_ms=repeat,settle_ms=settle,baseline_ms=baseline,threshold=threshold)
