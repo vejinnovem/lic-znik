@@ -1,4 +1,4 @@
-# lic-znik v0.16.1
+# lic-znik v0.16.2
 
 Use physical automotive instrument clusters with driving simulators. First supported profile: BMW E90 diesel UK (mph), Arduino Leonardo + Seeed CAN-BUS Shield V2 (MCP2515, 16 MHz, CS D9, 100 kb/s). First game integration: BeamNG.drive (OutGauge + optional Lua extension). For simulator setups only; do not connect this project to an operational vehicle.
 
@@ -41,7 +41,7 @@ Smoke test after flashing: check LED off at startup, CAMLED 1/0, STATUS, CAMLED 
 
 Manual LED buttons use a dedicated local endpoint without stopping game telemetry or requiring the bench confirmation checkbox. The confirmation checkbox has been removed. All experimental CAN tests are for isolated bench clusters only. The LED status text reports queue acceptance; check the serial monitor for firmware acknowledgement.
 
-1. Update to v0.16.1 or later; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
+1. Update to v0.16.2 or later; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
 2. Run CAMERA.bat once to install optional OpenCV (headless, FFmpeg backend), then restart lic-znik via START.bat. Existing simulator usage does not require OpenCV.
 3. Connect the real COM port, stop BeamNG telemetry and any demo, and wait for the serial queue to drain. Open the Discovery Lab tab.
 4. Enter the camera's RTSP URL (including credentials if needed), connect and wait for Live. With Remember RTSP locally enabled (default), the full camera address, including credentials, is stored in this browser's local storage on the local application origin. It is not uploaded to GitHub. Disable the checkbox or use Forget address to remove the stored URL. Keep the camera and lighting fixed. Prefer a low-latency substream and disable automatic exposure if possible.
@@ -62,7 +62,13 @@ Before scanning, the server sends STOP, checks BASE_TX=0 and verifies that TX_OK
 
 Progress shows seconds per test, latest marker latency and visual candidate rate. After at least 100 completed tests with at most 1% candidates, a warning suggests possible missing wake/keepalive frames, unsuitable payload/DLC or detection threshold; it is not proof of sleep. Clock/LCD changes are not filtered. The full-width Discovery layout places the mirrored serial log beside the camera and sweep controls above a separate gallery.
 
-The scan runs in the local server and is not dependent on the browser tab remaining open. Keep the computer, camera, Arduino and server running. Stop sweep cancels the current test; a lost camera/serial reply, failed cleanup or low disk space stops the session. Duration is checked between trials. All completed trials have a result.json; three PNGs are stored only when at least one instrument region meets the selected threshold. Manual tests still save all images. The live gallery appends candidate rows; Load saved image results restores all saved image rows in pages. The standard history selector remains limited to the latest 200 image-bearing results. The sweep itself does not resume automatically after server restart. No firmware reflash is required if v0.4.2 is already installed.
+The scan runs in the local server and is not dependent on the browser tab remaining open. Keep the computer, camera, Arduino and server running. Stop sweep cancels the current test; a lost camera/serial reply, failed cleanup or low disk space stops the session. Duration is checked between trials. All completed trials have a result.json; four PNGs are stored only when at least one instrument region meets the selected threshold. Manual tests still save all images. The live gallery appends candidate rows; Load saved image results restores all saved image rows in pages. The standard history selector remains limited to the latest 200 image-bearing results. The sweep itself does not resume automatically after server restart. No firmware reflash is required if v0.4.2 is already installed.
+
+## Optical change exposure (v0.16.2)
+
+The optical marker now turns on before the first CAN command, with a 150 ms physical lead. The camera reader processes each decoded frame from the detected LED rising edge until the detected falling edge. The saved after.png is the frame with the greatest regional change, not the last frame. diff.png remains its ordinary absolute difference from baseline. heat.png is the cumulative change exposure: pixels changed by at least 25 intensity levels relative to baseline in any frame are retained, with a cool-to-warm colour scale based on the fraction of frames changed. Unchanged pixels and the marker are black; only marked instrument regions contribute. This detects brief visible movements even if the needle returns to its initial position, but cannot detect events missed by the camera frame rate.
+
+The sweep candidate threshold now applies to the union of changed pixels across the window as well as the peak frame. This may collect more noise or clock changes, so calibrate again with the same observation settings. The result includes frame count, peak offset, per-region peak and exposure percentages. The gallery shows baseline, peak and heatmap with a link to the ordinary peak difference; older results retain the old layout. No firmware update is needed.
 
 ## Web installation and maintenance
 

@@ -103,15 +103,17 @@
     const card=document.createElement('article');card.className='discSweepRow';
     const title=document.createElement('div');title.className='discSweepTitle';
     const scores=Object.entries(r.scores||{}).sort((a,b)=>b[1].changed_pct-a[1].changed_pct);
-    title.textContent=r.command+' · '+r.latency_ms+' ms · '+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
+    title.textContent=r.command+' · '+r.latency_ms+' ms · '+(r.frames_analyzed==null?'':r.frames_analyzed+' frames · exposure '+r.exposure_changed_pct+'% · ')+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
     card.append(title);
     const grid=document.createElement('div');grid.className='discResults';
-    for(const [label,name] of [['Before','before'],['Marker detected','after'],['Absolute difference','diff']]){
+    for(const [label,name] of [['Before','before'],[r.heat_saved?'Peak reaction':'Marker detected','after'],[r.heat_saved?'Change exposure':'Absolute difference',r.heat_saved?'heat':'diff']]){
       const fig=document.createElement('figure'),cap=document.createElement('figcaption'),a=document.createElement('a'),img=document.createElement('img');
       const url='/api/discovery/image/'+r.id+'/'+name;
       cap.textContent=label;a.href=url;a.target='_blank';a.rel='noopener';img.src=url;img.loading='lazy';img.decoding='async';img.alt=label; a.append(img);fig.append(cap,a);grid.append(fig);
     }
-    card.append(grid);el('Gallery').append(card);
+    card.append(grid);
+    if(r.heat_saved){const link=document.createElement('a');link.textContent='Peak-frame absolute difference';link.href='/api/discovery/image/'+r.id+'/diff';link.target='_blank';link.rel='noopener';card.append(link);}
+    el('Gallery').append(card);
   }
   async function updateSweep(sw){
     if(!sw)return;
@@ -150,17 +152,21 @@
     if(result){
       if(result.state==='Done'){
         const kind=result.command==='CALIBRATE'?'Calibration (no test CAN command)':'Test: '+result.command;
-        el('Summary').textContent=kind+' · completed · marker latency '+result.latency_ms+' ms · LED '+result.led_off+' → '+result.led_on+' · saved '+result.id+(result.cleanup_warning?' · '+result.cleanup_warning:'')+(result.save_warning?' · '+result.save_warning:'');
+        el('Summary').textContent=kind+' · completed · marker latency '+result.latency_ms+' ms · LED '+result.led_off+' → '+result.led_on+(result.frames_analyzed==null?'':' · '+result.frames_analyzed+' frames · exposure '+result.exposure_changed_pct+'% · peak +'+result.peak_offset_ms+' ms')+' · saved '+result.id+(result.cleanup_warning?' · '+result.cleanup_warning:'')+(result.save_warning?' · '+result.save_warning:'');
         for(const [name,score] of Object.entries(result.scores||{}).sort((a,b)=>b[1].changed_pct-a[1].changed_pct)){
           const row=document.createElement('tr');
-          for(const value of [name,Number(score.changed_pct).toFixed(2)+'%',Number(score.mean).toFixed(2)]){
+          for(const value of [name,Number(score.changed_pct).toFixed(2)+'%',Number(score.mean).toFixed(2),result.region_exposure_pct?.[name]==null?'—':Number(result.region_exposure_pct[name]).toFixed(2)+'%']){
             const cell=document.createElement('td');cell.textContent=value;row.append(cell);
           }
           el('Scores').append(row);
         }
       } else el('Summary').textContent=(result.error||result.state)+(result.cleanup_warning?' · '+result.cleanup_warning:'');
     } else el('Summary').textContent='No saved result.';
-    for(const [id,n] of [['Before','before'],['After','after'],['Diff','diff']]){
+    el('AfterCaption').textContent=result?.heat_saved?'Peak reaction':'Marker detected';
+    el('DiffCaption').textContent=result?.heat_saved?'Change exposure':'Absolute difference';
+    const diffLink=el('PeakDiffLink');diffLink.hidden=!result?.heat_saved;
+    if(result?.heat_saved)diffLink.href='/api/discovery/image/'+result.id+'/diff';else diffLink.removeAttribute('href');
+    for(const [id,n] of [['Before','before'],['After','after'],['Diff',result?.heat_saved?'heat':'diff']]){
       const img=el(id),link=el(id+'Link');
       if(result?.id){const url='/api/discovery/image/'+result.id+'/'+n;img.src=url;link.href=url;}
       else {img.removeAttribute('src');link.removeAttribute('href');}
