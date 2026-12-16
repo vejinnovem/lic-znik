@@ -35,6 +35,34 @@ class CameraLabTests(unittest.TestCase):
             self.assertEqual(lab.history(),[good])
             self.assertEqual(lab.image(good['id'],'heat'),b'test')
 
+    def test_compact_evidence(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        rng=np.random.default_rng(42)
+        image=rng.integers(0,256,(60,80,3),dtype=np.uint8)
+        gray=image[:,:,0].copy()
+        with tempfile.TemporaryDirectory() as d:
+            lab=CameraLab(d)
+            folder=lab.run_folder('a'*32)
+            key='20261216-110500-12345678'
+            for name,img in [('before',image),('after',image),('heat',image),('diff',gray)]:
+                ext,data=lab.encode_evidence(name,img)
+                (folder/(key+'-'+name+ext)).write_bytes(data)
+                self.assertEqual(lab.image(key,name),data)
+                flags=cv2.IMREAD_GRAYSCALE if img.ndim==2 else cv2.IMREAD_COLOR
+                decoded=cv2.imdecode(np.frombuffer(data,dtype=np.uint8),flags)
+                self.assertEqual(decoded.shape,img.shape)
+                if name in ('heat','diff'):
+                    self.assertIn(ext,('.webp','.png'))
+                    self.assertTrue(np.array_equal(decoded,img))
+                else: self.assertEqual(ext,'.jpg')
+            old=lab.root/'20261216-110454-96daf4c1'
+            old.mkdir()
+            (old/'before.png').write_bytes(b'legacy')
+            self.assertEqual(lab.image(old.name,'before'),b'legacy')
+
     def test_falling_edge_with_exposure_drift(self):
         try:
             import cv2
