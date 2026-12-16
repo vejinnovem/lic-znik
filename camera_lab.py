@@ -15,6 +15,12 @@ class PeakCapture:
         self.fall=None
         self.off_requested=False
         self.led_on=None
+        self.led_peak=None
+        self.led_last=None
+        self.fall_min=None
+        self.fall_limit=None
+        self.fall_samples=0
+        self.below=0
         self.best=None
         self.best_key=(-1,-1)
         self.best_scores={}
@@ -36,13 +42,26 @@ class PeakCapture:
             try:
                 if frame.shape!=self.base.shape: raise ValueError('Camera resolution changed.')
                 bright=CameraLab.brightness(frame,self.regions['led'])
+                self.led_last=bright
                 if self.rise is None:
                     if bright<self.low+self.threshold: return
                     self.rise=stamp
                     self.led_on=bright
-                if self.off_requested and bright<=self.low+self.threshold/2:
-                    self.fall=stamp
-                    return
+                    self.led_peak=bright
+                if not self.off_requested:
+                    self.led_peak=max(self.led_peak,bright)
+                else:
+                    self.fall_samples+=1
+                    self.fall_min=bright if self.fall_min is None else min(self.fall_min,bright)
+                    # A relative threshold tolerates exposure drift while retaining hysteresis.
+                    self.fall_limit=self.low+max(self.threshold/2,0.25*(self.led_on-self.low))
+                    if bright<=self.fall_limit:
+                        self.below+=1
+                        if self.below>=2:
+                            self.fall=stamp
+                            return
+                        return
+                    self.below=0
                 # One full image difference per decoded frame; use the same
                 # threshold as the original changed-pixel detector.
                 d=cv2.absdiff(self.base,frame).max(axis=2)
@@ -73,6 +92,11 @@ class PeakCapture:
 
     def mark_off(self):
         with self.lock: self.off_requested=True
+
+    def diagnostics(self):
+        with self.lock:
+            vals=dict(led_off=self.low,led_on=self.led_on,led_peak=self.led_peak,led_last=self.led_last,fall_min=self.fall_min,fall_limit=self.fall_limit)
+            return dict(**{k:round(v,1) if v is not None else None for k,v in vals.items()},fall_samples=self.fall_samples,frames_analyzed=self.frames,rise_seen=self.rise is not None,fall_seen=self.fall is not None)
 
     def result(self):
         with self.lock:
@@ -119,6 +143,18 @@ class CameraLab:
             if not self.root.is_dir(): raise OSError('Discovery storage unavailable: '+str(self.root))
         else:
             self.root.mkdir(parents=True,exist_ok=True)
+
+    def run_folder(self, session):
+        self.ensure_storage()
+        folder=self.root/('sweep-'+session if session else 'manual')
+        folder.mkdir(exist_ok=True)
+        return folder
+
+    def append_result(self, result):
+        folder=self.run_folder(result.get('session'))
+        with (folder/'results.jsonl').open('a',encoding='utf-8') as fp:
+            fp.write(json.dumps(result,ensure_ascii=False)+'\n')
+            fp.flush()
 
     @staticmethod
     def normalize_url(url):
@@ -367,6 +403,7 @@ class CameraLab:
                 with self.lock: self.sweep['current']=cmd
                 result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat,baseline if self.sweep['completed'] else max(baseline,2000))
                 if result.get('state')!='Done':
+                    with self.lock: self.sweep['failed_command']=cmd; self.sweep['failed_result']=result
                     final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
                     break
                 with self.lock:
@@ -397,7 +434,7 @@ class CameraLab:
                     self.result={'state':'Sweep finished','stage':final}
                     try:
                         self.ensure_storage()
-                        (self.root/('sweep-'+session+'.json')).write_text(json.dumps(self.sweep,indent=2),encoding='utf-8')
+                        (self.run_folder(session)/'summary.json').write_text(json.dumps(self.sweep,indent=2),encoding='utf-8')
                     except OSError:
                         self.sweep['assessment']+=' Could not save session summary.'
 
@@ -414,6 +451,9 @@ class CameraLab:
         restore=None
         result=None
         capture=None
+        key=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+        fields={}
+        reply=None
         try:
             status=bridge.lab_exchange('STATUS',self.cancel)
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
@@ -463,7 +503,7 @@ class CameraLab:
                     if g!=self.generation or self.state!='Live' or now-self.when>3:
                         raise ValueError('Camera disconnected or stalled.')
                 if now>=until and rise is not None: break
-                if repeat and cmd!='CALIBRATE' and now>=next_tx:
+                if repeat and cmd!='CALIBRATE' and now>=next_tx and now<until:
                     bridge.lab_exchange(cmd,self.cancel)
                     next_tx=time.monotonic()+repeat/1000
                 self.cancel.wait(.01)
@@ -487,10 +527,7 @@ class CameraLab:
             h,w=diff.shape
             x,y,a,b=regions['led']
             diff[int(y*h):min(h,round((y+b)*h)),int(x*w):min(w,round((x+a)*w))]=0
-            key=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
-            self.ensure_storage()
-            folder=self.root/key
-            folder.mkdir()
+            folder=self.run_folder(session)
             peak=max((d['changed_pct'] for d in scores.values()),default=0)
             exposure_peak=max(exposure.values(),default=0)
             images_saved=session is None or max(peak,exposure_peak)>=minimum
@@ -498,33 +535,30 @@ class CameraLab:
                 for name,img in [('before',base),('after',after),('diff',diff),('heat',heat)]:
                     ok,buf=cv2.imencode('.png',img)
                     if not ok: raise ValueError('Image encoding failed.')
-                    (folder/(name+'.png')).write_bytes(buf.tobytes())
+                    (folder/(key+'-'+name+'.png')).write_bytes(buf.tobytes())
             result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold)
             result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-exposure',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks,region_exposure_pct=exposure,exposure_changed_pct=exposure_peak,heat_saved=images_saved)
-            (folder/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         except Exception as e:
-            result=dict(state='Error',error=str(e),command=cmd)
+            result=dict(state='Error',id=key,error=str(e),command=cmd,session=session,reply=reply,sent=sent,images_saved=False,repeat_ms=repeat,settle_ms=settle,baseline_ms=baseline,threshold=threshold)
         finally:
             with self.lock: self.capture=None
             cleanup=[]
             # STATUS is a serial ordering barrier after an interrupted command.
-            try: bridge.lab_exchange('STATUS',threading.Event())
+            try: result['can_after_test']=dict(re.findall(r'(\w+)=([^ ]+)',bridge.lab_exchange('STATUS',threading.Event())))
             except Exception: pass
             for c in ['CAMLED 0']+([restore] if restore and sent else []):
                 try: bridge.lab_exchange(c,threading.Event())
                 except Exception: cleanup.append(c)
             try:
-                if 'CAMLED=0' not in bridge.lab_exchange('STATUS',threading.Event()): cleanup.append('LED off verification')
+                final_status=bridge.lab_exchange('STATUS',threading.Event())
+                result['can_after_cleanup']=dict(re.findall(r'(\w+)=([^ ]+)',final_status))
+                if 'CAMLED=0' not in final_status: cleanup.append('LED off verification')
             except Exception: cleanup.append('LED off verification')
             if cleanup: result['cleanup_warning']='Could not confirm: '+', '.join(cleanup)+'. Check Arduino manually.'
-            if result.get('id'):
-                try:
-                    p=self.root/result['id']/'result.json'
-                    tmp=p.with_suffix('.tmp')
-                    tmp.write_text(json.dumps(result,indent=2),encoding='utf-8')
-                    tmp.replace(p)
-                except OSError:
-                    result['save_warning']='Could not update result metadata.'
+            result['can_before']=fields
+            if capture is not None: result['marker']=capture.diagnostics()
+            try: self.append_result(result)
+            except OSError as e: result['save_warning']='Could not save result metadata: '+str(e)
             if session is None:
                 with bridge.lock:
                     bridge.lab_active=False
@@ -536,20 +570,33 @@ class CameraLab:
     def history(self, limit=200, offset=0):
         if not self.root.is_dir(): return []
         rows=[]
-        for folder in sorted(self.root.iterdir(),key=lambda p:p.name,reverse=True):
-            if not folder.is_dir() or not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',folder.name): continue
-            try:
-                result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
-                if not isinstance(result,dict) or result.get('id')!=folder.name or result.get('state')!='Done' or result.get('images_saved') is False: continue
-                if offset:
-                    offset-=1
-                    continue
-                rows.append(result)
-            except (OSError,ValueError): continue
-            if len(rows)>=limit: break
-        return rows
+        for folder in self.root.iterdir():
+            if not folder.is_dir(): continue
+            if re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',folder.name):
+                try:
+                    result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
+                    if isinstance(result,dict) and result.get('id')==folder.name and result.get('state')=='Done' and result.get('images_saved') is not False:
+                        rows.append(result)
+                except (OSError,ValueError): continue
+            elif folder.name=='manual' or re.fullmatch(r'sweep-[a-f0-9]{32}',folder.name):
+                try:
+                    with (folder/'results.jsonl').open(encoding='utf-8') as fp:
+                        for line in fp:
+                            try: result=json.loads(line)
+                            except ValueError: continue
+                            if isinstance(result,dict) and result.get('state')=='Done' and result.get('images_saved') is True:
+                                rows.append(result)
+                except OSError: continue
+        rows.sort(key=lambda r:r.get('id',''),reverse=True)
+        return rows[offset:offset+limit]
 
     def image(self,key,name):
         if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or name not in ('before','after','diff','heat'):
             raise ValueError('Invalid image.')
-        return (self.root/key/(name+'.png')).read_bytes()
+        old=self.root/key/(name+'.png')
+        if old.is_file(): return old.read_bytes()
+        for folder in self.root.iterdir():
+            if folder.name=='manual' or re.fullmatch(r'sweep-[a-f0-9]{32}',folder.name):
+                path=folder/(key+'-'+name+'.png')
+                if path.is_file(): return path.read_bytes()
+        raise FileNotFoundError('Image unavailable.')
