@@ -124,7 +124,6 @@ class CameraLab:
 
     @classmethod
     def brightness(cls, frame, box):
-        import cv2
         # Max colour channel detects saturated red/green LEDs as well as white.
         return float(cls.crop(frame,box).max(axis=2).mean())
 
@@ -198,10 +197,13 @@ class CameraLab:
             else: reply='Calibration only'
             if self.cancel.wait(settle/1000): raise ValueError('Cancelled.')
             self.stage('Waiting for optical rising edge')
+            seq,_,frame=self.latest()
+            if self.brightness(frame,regions['led'])>=low+threshold/2:
+                raise ValueError('LED region changed before marker. Tighten ROI or adjust exposure.')
             start=time.monotonic()
             bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
             deadline=start+10
-            # Use last frame sequence before LED command (not after ACK).
+            # Use the last frame sequence before the marker command.
             while True:
                 seq,stamp,frame=self.next_frame(seq,deadline,g)
                 bright=self.brightness(frame,regions['led'])
@@ -239,9 +241,15 @@ class CameraLab:
             result=dict(state='Error',error=str(e),command=cmd)
         finally:
             cleanup=[]
+            # STATUS is a serial ordering barrier after an interrupted command.
+            try: bridge.lab_exchange('STATUS',threading.Event())
+            except Exception: pass
             for c in ['CAMLED 0']+([restore] if restore and sent else []):
                 try: bridge.lab_exchange(c,threading.Event())
                 except Exception: cleanup.append(c)
+            try:
+                if 'CAMLED=0' not in bridge.lab_exchange('STATUS',threading.Event()): cleanup.append('LED off verification')
+            except Exception: cleanup.append('LED off verification')
             if cleanup: result['cleanup_warning']='Could not confirm: '+', '.join(cleanup)+'. Check Arduino manually.'
             with bridge.lock:
                 bridge.lab_active=False
