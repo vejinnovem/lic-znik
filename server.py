@@ -1,5 +1,5 @@
 """E90 Control — local HTTP/serial bridge, firmware v0.4."""
-import argparse, collections, datetime, json, os, pathlib, re, threading, time, webbrowser, hmac, sys
+import argparse, collections, datetime, json, os, pathlib, re, threading, time, webbrowser, hmac, sys, tempfile
 import management as M
 from camera_lab import CameraLab
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,8 +10,18 @@ from profiles import DEFAULT_PROFILE, PROFILES
 ROOT = pathlib.Path(__file__).resolve().parent
 CONFIG = pathlib.Path(os.environ.get('LOCALAPPDATA') or pathlib.Path.home() / '.config') / 'E90Control' / 'settings.json'
 
+DEFAULT_DISCOVERY_ROOT = CONFIG.parent / 'discovery'
+
+def discovery_path(value):
+    if not isinstance(value, str) or len(value)>2048:
+        raise ValueError('Enter an absolute folder path, or leave blank for the default.')
+    if not value.strip(): return DEFAULT_DISCOVERY_ROOT
+    p = pathlib.Path(os.path.expandvars(value.strip())).expanduser()
+    if not p.is_absolute(): raise ValueError('Enter an absolute folder path.')
+    return p
+
 def load_settings():
-    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000,'discovery_mode':False}
+    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000,'discovery_mode':False,'discovery_root':''}
     try:
         raw = json.loads(CONFIG.read_text(encoding='utf-8'))
         if not isinstance(raw, dict): return defaults
@@ -19,6 +29,7 @@ def load_settings():
         if type(raw.get('udp_port')) is int and 1024 <= raw['udp_port'] <= 65535: defaults['udp_port'] = raw['udp_port']
         if raw.get('rpm_max') in (4000, 6000): defaults['rpm_max'] = raw['rpm_max']
         if raw.get('profile') in PROFILES: defaults['profile']=raw['profile']
+        if isinstance(raw.get('discovery_root'),str): defaults['discovery_root']=raw['discovery_root']
         if raw.get('discovery_mode') is True: defaults['discovery_mode']=True
         if raw.get('rpm_mode') in ('direct','scaled'): defaults['rpm_mode']=raw['rpm_mode']
         if type(raw.get('source_rpm_max')) is int and 1000 <= raw['source_rpm_max'] <= 20000: defaults['source_rpm_max']=raw['source_rpm_max']
@@ -56,7 +67,7 @@ class Bridge:
         self.beam.rpm_mode=self.settings['rpm_mode']; self.beam.source_rpm_max=self.settings['source_rpm_max']
         threading.Thread(target=self.worker, daemon=True).start()
 
-    def save_settings(self):
+    def save_settings(self, strict=False):
         try:
             CONFIG.parent.mkdir(parents=True, exist_ok=True)
             tmp = CONFIG.with_suffix('.tmp')
@@ -64,6 +75,7 @@ class Bridge:
             tmp.replace(CONFIG)
         except OSError as e:
             self.log('ERR', 'Could not save settings: ' + str(e))
+            if strict: raise
 
     def connect_and_start(self, name, udp_port=None, rpm_max=None):
         with self.lock:
@@ -361,7 +373,27 @@ class Bridge:
     mock_frames={}
 
 B=Bridge()
-LAB=CameraLab(CONFIG.parent / 'discovery')
+LAB=CameraLab(discovery_path(B.settings['discovery_root']), require_existing=bool(B.settings['discovery_root'].strip()))
+
+def storage_settings():
+    with B.lock:
+        return dict(configured=B.settings['discovery_root'],active=str(LAB.root),default=str(DEFAULT_DISCOVERY_ROOT),restart_required=discovery_path(B.settings['discovery_root'])!=LAB.root)
+
+def set_storage(value):
+    with B.lock:
+        if B.lab_active or B.maintenance: raise ValueError('Stop the Discovery test first.')
+        p=discovery_path(value)
+        if not value.strip(): p.mkdir(parents=True,exist_ok=True)
+        if not p.is_dir(): raise ValueError('Folder does not exist. Create it in Explorer first.')
+        with tempfile.NamedTemporaryFile(dir=p,prefix='.licznik-write-test-',delete=True) as probe:
+            probe.write(b'lic-znik'); probe.flush()
+        old=B.settings['discovery_root']
+        B.settings['discovery_root']=str(p) if value.strip() else ''
+        try: B.save_settings(strict=True)
+        except OSError:
+            B.settings['discovery_root']=old
+            raise
+        return storage_settings()
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def respond(self, obj, code=200):
@@ -374,6 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import urlparse,parse_qs
         u=urlparse(self.path)
         if u.path=='/api/maintenance': return self.respond(M.status())
+        if u.path=='/api/maintenance/storage': return self.respond(storage_settings())
         if u.path=='/api/discovery/state': return self.respond(LAB.snapshot())
         if u.path=='/api/discovery/history':
             try: offset=max(0,int(parse_qs(u.query).get('offset',['0'])[0]))
@@ -436,6 +469,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not M.LOCK.acquire(blocking=False): return self.respond({'error':'Another maintenance operation is running.'},409)
                 try:
                     if B.maintenance: return self.respond({'error':'Server is restarting.'},409)
+                    if path=='/api/maintenance/storage': return self.respond(set_storage(j.get('path')))
                     if path=='/api/maintenance/check': return self.respond(M.check_update())
                     if path=='/api/integrations/beamng/install': return self.respond(M.install_integration(j.get('folder')))
                     if path in ('/api/maintenance/restart','/api/maintenance/update'):
