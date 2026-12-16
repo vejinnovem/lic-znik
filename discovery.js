@@ -121,8 +121,8 @@
     if(gallerySaved)return;
     el('SweepProgress').max=Math.max(1,sw.total);el('SweepProgress').value=sw.completed;
     const elapsed=sw.elapsed_s||0;
-    const remaining=sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
-    el('SweepStatus').textContent=sw.state+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:'');
+    const remaining=sw.state==='Running'&&sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
+    el('SweepStatus').textContent=sw.state+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:sw.failed_command?' · failed: '+sw.failed_command:'');
     el('Assessment').textContent=(sw.quiet_verified?'Background CAN verified quiet. ':'Quiet CAN verification pending. ')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
     if(galleryOffset<sw.hits){
       const f=await api('discovery/sweep/feed?offset='+galleryOffset);
@@ -168,7 +168,7 @@
     if(result?.heat_saved)diffLink.href='/api/discovery/image/'+result.id+'/diff';else diffLink.removeAttribute('href');
     for(const [id,n] of [['Before','before'],['After','after'],['Diff',result?.heat_saved?'heat':'diff']]){
       const img=el(id),link=el(id+'Link');
-      if(result?.id){const url='/api/discovery/image/'+result.id+'/'+n;img.src=url;link.href=url;}
+      if(result?.id&&result.images_saved!==false){const url='/api/discovery/image/'+result.id+'/'+n;img.src=url;link.href=url;}
       else {img.removeAttribute('src');link.removeAttribute('href');}
     }
   }
