@@ -1,5 +1,5 @@
 """Bench-only camera acquisition and optical marker test for lic-znik."""
-import json, pathlib, re, threading, time, uuid
+import json, os, pathlib, re, threading, time, uuid
 from urllib.parse import urlsplit
 
 class CameraLab:
@@ -17,12 +17,23 @@ class CameraLab:
         self.cancel=threading.Event()
         self.result=None
 
-    def connect(self, url):
+    @staticmethod
+    def normalize_url(url):
         if not isinstance(url,str) or len(url)>2048:
             raise ValueError('Enter an RTSP URL.')
+        url=url.strip()
         p=urlsplit(url)
-        if p.scheme not in ('rtsp','rtsps') or not p.hostname:
-            raise ValueError('Only RTSP/RTSPS URLs are accepted.')
+        if p.scheme not in ('rtsp','rtsps','rtspt') or not p.hostname:
+            raise ValueError('Only RTSP/RTSPS/RTSPT URLs are accepted.')
+        # VLC-style RTSPT is RTSP with interleaved TCP transport.
+        if p.scheme=='rtspt': url='rtsp'+url[url.index(':'):]
+        return url
+
+    def connect(self, url):
+        url=self.normalize_url(url)
+        # Use TCP by default; administrators may override FFmpeg options
+        # before starting lic-znik for cameras requiring UDP.
+        os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS','rtsp_transport;tcp')
         try:
             import cv2
         except ImportError:
@@ -38,9 +49,11 @@ class CameraLab:
 
     def reader(self, cv2, url, g):
         cap=None
+        failure='Could not open RTSP stream (check URL, credentials, port and TCP transport)'
         try:
-            cap=cv2.VideoCapture(url,cv2.CAP_FFMPEG,[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,5000,cv2.CAP_PROP_READ_TIMEOUT_MSEC,3000])
+            cap=cv2.VideoCapture(url,cv2.CAP_FFMPEG,[cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,10000,cv2.CAP_PROP_READ_TIMEOUT_MSEC,5000])
             if not cap.isOpened(): raise RuntimeError()
+            failure='RTSP opened but no video frames received, or stream disconnected'
             while True:
                 with self.lock:
                     if g!=self.generation: return
@@ -56,7 +69,7 @@ class CameraLab:
         except Exception:
             with self.condition:
                 if g==self.generation:
-                    self.state='Stream unavailable or disconnected'
+                    self.state=failure
                     self.frame=None
                     self.condition.notify_all()
         finally:
