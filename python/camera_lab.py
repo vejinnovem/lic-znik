@@ -865,12 +865,14 @@ class CameraLab:
         return rows[offset:offset+limit]
 
     def image(self,key,name):
-        if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or name not in ('before','after','diff','heat'):
+        event=bool(re.fullmatch(r'event-[0-7]',name))
+        if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or (not event and name not in ('before','after','diff','heat')):
             raise ValueError('Invalid image.')
-        old=self.root/key/(name+'.png')
+        ext='.jpg' if event else '.png'
+        old=self.root/key/(name+ext)
         if old.is_file(): return old.read_bytes()
         for folder in self.root.iterdir():
             if folder.name=='manual' or re.fullmatch(r'sweep-[a-f0-9]{32}',folder.name):
-                path=folder/(key+'-'+name+'.png')
+                path=folder/(key+'-'+name+ext)
                 if path.is_file(): return path.read_bytes()
         raise FileNotFoundError('Image unavailable.')
