@@ -560,7 +560,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,payload_count=len(payloads),payload_dlcs=sorted({len(p.split()) for p in payloads}),raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,payload_count=len(payloads),payload_dlcs=sorted({len(p.split()) for p in payloads}),raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,saved_image_bytes=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -678,6 +678,7 @@ class CameraLab:
                         self.sweep['raw_frames_attempted']+=1
                         self.sweep['raw_frames_ok']+=1
                         self.sweep.update(current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0)
+                with self.lock: self.sweep['saved_image_bytes']+=result.get('image_bytes',0)
                 if result.get('rx_overflow_seen'):
                     with self.lock: self.sweep['rx_overflow_seen']=True
                 if result.get('optical_warning'):
@@ -769,6 +770,27 @@ class CameraLab:
     def stage(self, stage):
         with self.lock: self.result={'state':'Running','stage':stage}
 
+    @staticmethod
+    def encode_evidence(name, img):
+        """Keep analytical images lossless; compress photographic evidence."""
+        import cv2
+        if name in ('before','after') or name.startswith('event-'):
+            ext='.jpg'
+            ok,buf=cv2.imencode(ext,img,[cv2.IMWRITE_JPEG_QUALITY,85])
+        else:
+            # OpenCV WEBP quality > 100 selects lossless encoding.
+            # Some OpenCV distributions lack this encoder: retain PNG fallback.
+            ext='.webp'
+            try:
+                ok,buf=cv2.imencode(ext,img,[cv2.IMWRITE_WEBP_QUALITY,101])
+            except (cv2.error,AttributeError):
+                ok=False
+            if not ok:
+                ext='.png'
+                ok,buf=cv2.imencode(ext,img,[cv2.IMWRITE_PNG_COMPRESSION,6])
+        if not ok: raise ValueError('Image encoding failed: '+name)
+        return ext,buf.tobytes()
+
     def save_capture(self,capture,key,cmd,reply,regions,settle,threshold,session,minimum,repeat,baseline,fields,pulse_mode,partial=False):
         import cv2
         base=capture.base
@@ -783,20 +805,21 @@ class CameraLab:
         peak=max((d['changed_pct'] for d in scores.values()),default=0)
         exposure_peak=max(exposure.values(),default=0)
         images_saved=partial or session is None or max(peak,exposure_peak)>=minimum or (pulse_mode and bool(capture.change_events))
-        if images_saved:
-            for name,img in [('before',base),('after',after),('diff',diff),('heat',heat)]:
-                ok,buf=cv2.imencode('.png',img,[cv2.IMWRITE_PNG_COMPRESSION,1])
-                if not ok: raise ValueError('Image encoding failed.')
-                (folder/(key+'-'+name+'.png')).write_bytes(buf.tobytes())
+        image_files={}
+        image_bytes=0
         event_files=[]
-        if pulse_mode and images_saved:
-            for i,img in enumerate(capture.event_images):
-                ok,buf=cv2.imencode('.jpg',img,[cv2.IMWRITE_JPEG_QUALITY,90])
-                if not ok: raise ValueError('Event image encoding failed.')
-                name=key+'-event-'+str(i)+'.jpg'
-                (folder/name).write_bytes(buf.tobytes())
-                event_files.append(name)
-        result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold,event_files=event_files)
+        if images_saved:
+            evidence=[('before',base),('after',after),('diff',diff),('heat',heat)]
+            if pulse_mode:
+                evidence.extend(('event-'+str(i),img) for i,img in enumerate(capture.event_images))
+            for name,img in evidence:
+                ext,data=self.encode_evidence(name,img)
+                filename=key+'-'+name+ext
+                (folder/filename).write_bytes(data)
+                image_files[name]=filename
+                image_bytes+=len(data)
+                if name.startswith('event-'): event_files.append(filename)
+        result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold,event_files=event_files,image_files=image_files,image_bytes=image_bytes)
         result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-exposure',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks,region_exposure_pct=exposure,exposure_changed_pct=exposure_peak,heat_saved=images_saved)
         if partial: result['partial_capture']=True
         return result
@@ -1029,11 +1052,13 @@ class CameraLab:
         event=bool(re.fullmatch(r'event-[0-7]',name))
         if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or (not event and name not in ('before','after','diff','heat')):
             raise ValueError('Invalid image.')
-        ext='.jpg' if event else '.png'
-        old=self.root/key/(name+ext)
-        if old.is_file(): return old.read_bytes()
+        extensions=('.jpg','.png','.webp') if event or name in ('before','after') else ('.webp','.png','.jpg')
+        for ext in extensions:
+            old=self.root/key/(name+ext)
+            if old.is_file(): return old.read_bytes()
         for folder in self.root.iterdir():
             if folder.name=='manual' or re.fullmatch(r'sweep-[a-f0-9]{32}',folder.name):
-                path=folder/(key+'-'+name+ext)
-                if path.is_file(): return path.read_bytes()
+                for ext in extensions:
+                    path=folder/(key+'-'+name+ext)
+                    if path.is_file(): return path.read_bytes()
         raise FileNotFoundError('Image unavailable.')
