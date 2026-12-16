@@ -79,6 +79,41 @@ class CameraLabTests(unittest.TestCase):
         with self.assertRaises(ValueError): CameraLab.rapid_groups(commands,33)
         with self.assertRaises(ValueError): CameraLab.rapid_groups(commands,1)
 
+    def test_cold_tx_tolerance(self):
+        good=dict(READY='1',FW='0.4.3',CANCTRL='0F',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
+        fail=dict(good,TEC='8',TX_FAIL='1')
+        self.assertTrue(CameraLab.can_health(fail))
+        self.assertEqual(CameraLab.can_health(fail,True),'')
+        self.assertEqual(CameraLab.can_trial_warning(good,fail,1,True),'')
+        self.assertTrue(CameraLab.can_trial_warning(good,fail,0,True))
+        self.assertTrue(CameraLab.can_health(dict(fail,TEC='96'),True))
+        self.assertTrue(CameraLab.can_health(dict(fail,EFLG='20'),True))
+        self.assertTrue(CameraLab.can_health(dict(fail,REC='1'),True))
+
+    def test_pulse_capture(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        base=np.zeros((100,100,3),dtype=np.uint8)
+        cap=PeakCapture(base,{'led':[0,0,.1,.1],'rpm':[.1,.1,.8,.8]},0,20,10,True)
+        cap.event_threshold=1
+        lit=base.copy();lit[:10,:10]=255
+        cap.observe(lit,11)
+        cap.observe(base,11.3)
+        changed=lit.copy();changed[30:45,30:45]=255
+        cap.observe(changed,11.5)
+        cap.mark_off(1)
+        cap.observe(base,11.7)
+        self.assertIsNone(cap.state()[1])
+        cap.observe(base,12.4);cap.observe(base,12.5)
+        self.assertIsNotNone(cap.state()[1])
+        data=cap.pulse_diagnostics()
+        self.assertEqual(sum(e['on'] for e in data['led_edges']),2)
+        self.assertTrue(data['change_events'])
+        self.assertTrue(cap.event_images)
+        self.assertGreater(cap.result()[7]['rpm'],1)
+
     def test_control_advisory(self):
         sweep=dict(mode='profile',minimum_pct=3.5,control_hits=1,control_max_pct=27.18,control_region_max={'temperature':27.18,'rpm':0.38},strict_controls=False)
         warning,stop=CameraLab.control_assessment(sweep)
