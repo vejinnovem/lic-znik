@@ -404,10 +404,16 @@ class CameraLab:
             if fields.get('FW')!='0.4.3': return 'Flash firmware v0.4.3 first'
             if int(fields['CANCTRL'],16)&0x10: return 'MCP2515 ABAT still set'
             if int(fields['CANSTAT'],16)&0xE0: return 'MCP2515 not in normal mode'
-            if int(fields['TEC']) or int(fields['REC']) or int(fields['EFLG'],16):
+            if int(fields['TEC']) or int(fields['REC']) or (int(fields['EFLG'],16)&0x3F):
                 return 'CAN errors: TEC='+fields['TEC']+' REC='+fields['REC']+' EFLG='+fields['EFLG']
         except (KeyError,ValueError): return 'Incomplete CAN diagnostics'
         return ''
+
+    @staticmethod
+    def rx_overflow(fields):
+        # RX0OVR/RX1OVR are sticky receive-overrun flags, not bus-off.
+        try: return bool(int(fields.get('EFLG','0'),16)&0xC0)
+        except (TypeError,ValueError): return False
 
     @classmethod
     def can_trial_warning(cls, before, after):
@@ -437,7 +443,9 @@ class CameraLab:
             if self.cancel.wait(max(.5,quiet)): raise ValueError('Cancelled.')
             check=bridge.lab_exchange('STATUS',self.cancel)
             a,z=self.can_fields(status),self.can_fields(check)
-            with self.lock: self.sweep['can_preflight_before']=a; self.sweep['can_preflight_after']=z
+            with self.lock:
+                self.sweep['can_preflight_before']=a; self.sweep['can_preflight_after']=z
+                self.sweep['rx_overflow_seen']=any(self.rx_overflow(x) for x in (initial,a,z))
             if profile:
                 if z.get('BASE_TX')!='1' or z.get('IGN')!='1' or int(z.get('TX_OK','0'))<=int(a.get('TX_OK','0')):
                     health_failed=True
@@ -461,6 +469,8 @@ class CameraLab:
                     final='Stopped: less than 512 MiB free disk space';break
                 with self.lock: self.sweep['current']=cmd
                 result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat,baseline if self.sweep['completed'] else max(baseline,2000))
+                if result.get('rx_overflow_seen'):
+                    with self.lock: self.sweep['rx_overflow_seen']=True
                 warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}))
                 if warning:
                     with self.lock: self.sweep['can_warning']=warning
@@ -647,6 +657,7 @@ class CameraLab:
             if session is not None: result['background']=self.sweep.get('background')
             if off_status is not None: result['can_at_led_off']=off_status
             if capture is not None: result['marker']=capture.diagnostics()
+            result['rx_overflow_seen']=any(self.rx_overflow(result.get(k,{}) or {}) for k in ('can_before','can_after_test','can_at_led_off','can_after_cleanup'))
             if session is not None:
                 warning=self.can_trial_warning(fields,result.get('can_after_cleanup',{}))
                 if warning: result['can_warning']=warning

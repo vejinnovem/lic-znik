@@ -79,6 +79,14 @@ class CameraLabTests(unittest.TestCase):
         for bad in (dict(good,CANCTRL='18'),dict(good,TEC='23'),dict(good,EFLG='20'),dict(good,CANSTAT='40'),dict(good,FW='0.4.2')):
             self.assertTrue(CameraLab.can_health(bad))
         self.assertTrue(CameraLab.can_trial_warning(good,dict(good,TX_FAIL='1')))
+        for flag in ('40','80','C0'):
+            overflow=dict(good,EFLG=flag)
+            self.assertEqual(CameraLab.can_health(overflow),'')
+            self.assertEqual(CameraLab.can_trial_warning(good,overflow),'')
+            self.assertTrue(CameraLab.rx_overflow(overflow))
+        self.assertFalse(CameraLab.rx_overflow(good))
+        self.assertTrue(CameraLab.can_health(dict(good,EFLG='60')))
+        self.assertTrue(CameraLab.can_health(dict(good,EFLG='40',TEC='1')))
 
     def test_optical_timeout_with_fresh_frame(self):
         try: import numpy as np
