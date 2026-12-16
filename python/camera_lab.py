@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 class PeakCapture:
     """Observe decoded frames and accumulate a change exposure inside marked ROIs."""
-    def __init__(self, base, regions, low, threshold, start):
+    def __init__(self, base, regions, low, threshold, start, pulse_mode=False):
         self.base=base
         self.regions=regions
         self.low=low
@@ -14,6 +14,11 @@ class PeakCapture:
         self.rise=None
         self.fall=None
         self.off_requested=False
+        self.pulse_mode=pulse_mode
+        self.end_elapsed=None
+        self.led_edges=[]
+        self.observed_on=False
+        self.frame_observations=[]
         self.led_on=None
         self.led_peak=None
         self.led_last=None
@@ -48,7 +53,14 @@ class PeakCapture:
                     self.rise=stamp
                     self.led_on=bright
                     self.led_peak=bright
-                if not self.off_requested:
+                if self.pulse_mode:
+                    self.led_peak=max(self.led_peak,bright)
+                    limit=self.low+max(self.threshold/2,0.25*(self.led_on-self.low))
+                    on=bright>limit if self.observed_on else bright>=self.low+self.threshold
+                    if on!=self.observed_on:
+                        self.observed_on=on
+                        self.led_edges.append(dict(offset_ms=round((stamp-self.rise)*1000),on=on))
+                if not self.off_requested or (self.pulse_mode and (self.end_elapsed is None or stamp<self.rise+self.end_elapsed+.35)):
                     self.led_peak=max(self.led_peak,bright)
                 else:
                     self.fall_samples+=1
@@ -77,6 +89,8 @@ class PeakCapture:
                 key=(max((v['changed_pct'] for v in scores.values()),default=0),
                      max((v['mean'] for v in scores.values()),default=0))
                 self.frames+=1
+                if self.pulse_mode:
+                    self.frame_observations.append(dict(offset_ms=round((stamp-self.rise)*1000),led=self.observed_on,changed_pct=key[0]))
                 if key>self.best_key:
                     self.best_key=key
                     self.best=frame.copy()
@@ -90,8 +104,14 @@ class PeakCapture:
             if self.error: raise ValueError(self.error)
             return self.rise,self.fall
 
-    def mark_off(self):
-        with self.lock: self.off_requested=True
+    def mark_off(self, elapsed=None):
+        with self.lock:
+            self.end_elapsed=elapsed
+            self.off_requested=True
+
+    def pulse_diagnostics(self):
+        with self.lock:
+            return dict(led_edges=list(self.led_edges),frame_observations=list(self.frame_observations))
 
     def diagnostics(self):
         with self.lock:
@@ -363,12 +383,15 @@ class CameraLab:
         strict_controls=data.get('strict_controls',False)
         if type(strict_controls) is not bool: raise ValueError('Invalid strict control setting.')
         rapid=data.get('rapid',False)
+        pulse_mode=data.get('pulse_mode',False)
+        if type(pulse_mode) is not bool: raise ValueError('Invalid pulse mode.')
+        if pulse_mode: rapid=True
         block_size=data.get('block_size',16)
         gap_ms=data.get('gap_ms',50)
         if type(rapid) is not bool: raise ValueError('Invalid rapid mode.')
         if type(gap_ms) is not int or not 25<=gap_ms<=100: raise ValueError('Rapid spacing: 25–100 ms.')
         if type(block_size) is not int or not 2<=block_size<=32: raise ValueError('Rapid block: 2–32 frames.')
-        if mode.startswith('control-'): rapid=False
+        if mode.startswith('control-'): rapid=False; pulse_mode=False
         planned_raw=0 if mode.startswith('control-') else len(commands)
         if rapid: commands=self.rapid_groups(commands,block_size)
         if not mode.startswith('control-'): commands=['CALIBRATE']*controls+commands
@@ -397,7 +420,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,raw_frames_attempted=0,raw_frames_ok=0)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -414,13 +437,14 @@ class CameraLab:
         return dict(re.findall(r'(\w+)=([^ ]+)',status))
 
     @staticmethod
-    def can_health(fields):
+    def can_health(fields, tolerant=False):
         try:
             if fields.get('READY')!='1': return 'CAN not ready'
             if fields.get('FW')!='0.4.3': return 'Flash firmware v0.4.3 first'
             if int(fields['CANCTRL'],16)&0x10: return 'MCP2515 ABAT still set'
             if int(fields['CANSTAT'],16)&0xE0: return 'MCP2515 not in normal mode'
-            if int(fields['TEC']) or int(fields['REC']) or (int(fields['EFLG'],16)&0x3F):
+            tec=int(fields['TEC']); rec=int(fields['REC']); flags=int(fields['EFLG'],16)
+            if tec >= (96 if tolerant else 1) or rec or (flags&0x3F):
                 return 'CAN errors: TEC='+fields['TEC']+' REC='+fields['REC']+' EFLG='+fields['EFLG']
         except (KeyError,ValueError): return 'Incomplete CAN diagnostics'
         return ''
@@ -432,11 +456,11 @@ class CameraLab:
         except (TypeError,ValueError): return False
 
     @classmethod
-    def can_trial_warning(cls, before, after):
-        warning=cls.can_health(after)
+    def can_trial_warning(cls, before, after, tolerated_failures=0, tolerant=False):
+        warning=cls.can_health(after,tolerant)
         if warning: return warning
         try:
-            if int(after['TX_FAIL'])!=int(before['TX_FAIL']): return 'TX_FAIL changed during observation'
+            if int(after['TX_FAIL'])-int(before['TX_FAIL'])!=tolerated_failures: return 'Unexpected TX_FAIL change during observation'
         except (KeyError,ValueError): return 'Missing CAN transmission counters'
         return ''
 
@@ -454,10 +478,18 @@ class CameraLab:
         profile=self.sweep['background']=='profile'
         controls_only=self.sweep['mode'].startswith('control-')
         health_failed=False
+        tolerant=not profile and not controls_only and self.sweep.get('rapid',False)
         try:
             initial=self.can_fields(bridge.lab_exchange('STATUS',self.cancel))
             with self.lock: self.sweep['can_initial']=initial
             if initial.get('FW')!='0.4.3': raise ValueError('Flash firmware v0.4.3 first.')
+            # A single start-of-session reset clears stale noncritical TEC,
+            # without concealing repeated communication failures during the sweep.
+            if not profile and not controls_only and self.can_health(initial) and not self.can_health(initial,True):
+                bridge.lab_exchange('CANRESET',self.cancel)
+                reset=self.can_fields(bridge.lab_exchange('STATUS',self.cancel))
+                with self.lock: self.sweep['can_after_initial_reset']=reset
+                if self.can_health(reset): raise ValueError('CANRESET did not restore healthy controller.')
             self.stage('Activating E90 reference profile' if profile else 'Stopping all built-in CAN transmissions')
             bridge.lab_exchange('NORMAL' if profile else 'STOP',self.cancel)
             if profile: bridge.lab_exchange('CLOCKOFF',self.cancel)
@@ -491,20 +523,21 @@ class CameraLab:
                 if shutil.disk_usage(self.root).free<512*1024*1024:
                     final='Stopped: less than 512 MiB free disk space';break
                 batch=cmd if isinstance(cmd,list) else None
-                label=('RAPID '+batch[0].split()[1]+'–'+batch[-1].split()[1]+' ('+str(len(batch))+' frames)') if batch else cmd
+                label=(('PULSE ' if self.sweep.get('pulse_mode') else 'RAPID ')+batch[0].split()[1]+'–'+batch[-1].split()[1]+' ('+str(len(batch))+' frames)') if batch else cmd
                 with self.lock: self.sweep['current']=label
-                result=self.run(bridge,label,regions,settle,threshold,g,session,minimum,0 if batch else repeat,baseline if self.sweep['completed'] else max(baseline,2000),batch=batch,gap_ms=self.sweep['gap_ms'])
+                result=self.run(bridge,label,regions,settle,threshold,g,session,minimum,0 if batch else repeat,baseline if self.sweep['completed'] else max(baseline,2000),batch=batch,gap_ms=self.sweep['gap_ms'],pulse_mode=bool(batch and self.sweep.get('pulse_mode')),tolerant=bool(batch and tolerant))
                 if batch:
                     with self.lock:
                         self.sweep['raw_frames_attempted']+=len(result.get('tx_timeline',[]))
                         self.sweep['raw_frames_ok']+=sum(1 for x in result.get('tx_timeline',[]) if x.get('reply')=='TX RESULT=0')
+                        self.sweep['raw_frames_failed']+=result.get('tx_failures',0)
                 elif cmd!='CALIBRATE' and result.get('state')=='Done':
                     with self.lock:
                         self.sweep['raw_frames_attempted']+=1
                         self.sweep['raw_frames_ok']+=1
                 if result.get('rx_overflow_seen'):
                     with self.lock: self.sweep['rx_overflow_seen']=True
-                warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}))
+                warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}),result.get('tx_failures',0) if tolerant and batch else 0,tolerant and bool(batch))
                 if warning:
                     with self.lock: self.sweep['can_warning']=warning
                     if not controls_only: health_failed=True
@@ -584,7 +617,7 @@ class CameraLab:
     def stage(self, stage):
         with self.lock: self.result={'state':'Running','stage':stage}
 
-    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0, baseline=2000, batch=None, gap_ms=50):
+    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0, baseline=2000, batch=None, gap_ms=50,pulse_mode=False,tolerant=False):
         import cv2
         sent=False
         restore=None
@@ -597,13 +630,15 @@ class CameraLab:
         tx_timeline=[]
         tx_error=None
         failed_frame=None
+        tx_failures=0
+        consecutive=self.sweep.get('consecutive_tx_errors',0) if batch and session is not None else 0
         try:
             status=bridge.lab_exchange('STATUS',self.cancel)
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
             if cmd!='CALIBRATE' and 'READY=1' not in status: raise ValueError('CAN not ready.')
             fields=dict(re.findall(r'(\w+)=([^ ]+)',status))
             if session is not None and cmd!='CALIBRATE':
-                warning=self.can_health(fields)
+                warning=self.can_health(fields,tolerant)
                 if warning: raise ValueError('CAN before test: '+warning)
             if cmd.startswith(('RPM ','HIGHBEAM ')) and fields.get('BASE_TX')!='1': raise ValueError('Known E90 reference test needs E90 reference mode (NORMAL).')
             if cmd.startswith('RPM '): restore='RPM '+fields['RPM']
@@ -624,36 +659,63 @@ class CameraLab:
             if max(values[-3:])-min(values[-3:])>threshold/2: raise ValueError('LED baseline unstable.')
             self.stage('Starting optical observation')
             start=time.monotonic()
-            capture=PeakCapture(base,regions,low,threshold,start)
+            capture=PeakCapture(base,regions,low,threshold,start,pulse_mode)
             with self.lock: self.capture=capture
             # The physical LED starts before the first TX. The reader scores
             # each frame continuously, even while the serial thread waits.
             bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
             # Optical lead: allow the camera at least a frame to see the LED
             # before the cluster can react (without waiting for network latency).
-            if self.cancel.wait(.15): raise ValueError('Cancelled.')
+            if self.cancel.wait(.4 if pulse_mode else .15): raise ValueError('Cancelled.')
+            if pulse_mode:
+                bridge.lab_exchange('CAMLED 0',self.cancel)
+                if self.cancel.wait(.15): raise ValueError('Cancelled.')
             if batch:
                 self.stage('Sending rapid block / observing all frames')
                 for i,frame_cmd in enumerate(batch):
                     if self.cancel.is_set(): raise ValueError('Cancelled.')
-                    if time.monotonic()-start>=8: raise ValueError('Rapid block time budget exceeded.')
+                    if time.monotonic()-start>=15: raise ValueError('Rapid block time budget exceeded.')
                     with self.lock:
                         if g!=self.generation or self.state!='Live' or time.monotonic()-self.when>3:
                             raise ValueError('Camera disconnected or stalled.')
-                    entry=dict(command=frame_cmd,offset_ms=round((time.monotonic()-start)*1000))
+                    entry=dict(command=frame_cmd,number=self.sweep.get('raw_frames_attempted',0)+i+1,offset_ms=round((time.monotonic()-start)*1000))
+                    if pulse_mode:
+                        entry['led_on_ms']=round((time.monotonic()-start)*1000)
+                        bridge.lab_exchange('CAMLED PULSE 1000',self.cancel)
+                    entry['offset_ms']=round((time.monotonic()-start)*1000)
                     tx_timeline.append(entry)
                     sent=True
+                    failed=False
                     try:
                         entry['reply']=bridge.lab_exchange(frame_cmd,self.cancel)
+                        consecutive=0
                     except ValueError as e:
                         if self.cancel.is_set(): raise
-                        # Stop this block but finish optical capture, preserving any
-                        # reaction that preceded or accompanied loss of communication.
-                        tx_error=str(e); failed_frame=frame_cmd; entry['error']=tx_error
-                        entry['end_ms']=round((time.monotonic()-start)*1000)
-                        break
+                        entry['error']=str(e)
+                        failed=True
+                        # Only actual TX failure replies are tolerable. A missing
+                        # acknowledgement from Arduino itself remains fatal.
+                        if not re.fullmatch(r'CAN TX failed: TX RESULT=\d+',str(e)):
+                            tx_error=str(e); failed_frame=frame_cmd
+                        else:
+                            tx_failures+=1; consecutive+=1
+                            if not tolerant or consecutive>=8:
+                                tx_error=str(e) if not tolerant else '8 consecutive CAN TX failures'
+                                failed_frame=frame_cmd
+                            else:
+                                entry['can_status']=self.can_fields(bridge.lab_exchange('STATUS',self.cancel))
+                                problem=self.can_health(entry['can_status'],True)
+                                if problem:
+                                    tx_error=problem; failed_frame=frame_cmd
                     entry['end_ms']=round((time.monotonic()-start)*1000)
-                    if i+1<len(batch) and self.cancel.wait(gap_ms/1000): raise ValueError('Cancelled.')
+                    if pulse_mode:
+                        # Keep a visible pulse even when TX finishes in a few ms.
+                        left=max(0,.12-(time.monotonic()-start-entry['led_on_ms']/1000))
+                        if self.cancel.wait(left): raise ValueError('Cancelled.')
+                        bridge.lab_exchange('CAMLED 0',self.cancel)
+                        entry['led_off_ms']=round((time.monotonic()-start)*1000)
+                    if tx_error: break
+                    if i+1<len(batch) and self.cancel.wait(max(gap_ms/1000,.15 if failed else 0)): raise ValueError('Cancelled.')
                 reply='Rapid block'
             elif cmd!='CALIBRATE':
                 self.stage('Sending test command / observing all frames')
@@ -662,7 +724,7 @@ class CameraLab:
             else: reply='Calibration only'
             until=time.monotonic()+settle/1000
             next_tx=time.monotonic()+repeat/1000
-            deadline=start+10
+            deadline=max(start+10,until+10) if pulse_mode else start+10
             while True:
                 rise,fall=capture.state()
                 now=time.monotonic()
@@ -677,7 +739,7 @@ class CameraLab:
                     next_tx=time.monotonic()+repeat/1000
                 self.cancel.wait(.01)
             self.stage('Waiting for optical falling edge / scoring remaining frames')
-            capture.mark_off()
+            capture.mark_off(time.monotonic()-start if pulse_mode else None)
             bridge.lab_exchange('CAMLED 0',self.cancel)
             off_status=dict(re.findall(r'(\w+)=([^ ]+)',bridge.lab_exchange('STATUS',self.cancel)))
             if off_status.get('CAMLED')!='0': raise ValueError('Firmware did not confirm LED off.')
@@ -729,14 +791,19 @@ class CameraLab:
             result['can_before']=fields
             result['trial_kind']='control' if cmd=='CALIBRATE' else 'rapid' if batch else 'test'
             if batch:
-                result.update(batch_commands=batch,tx_timeline=tx_timeline,gap_ms=gap_ms,tx_error=tx_error,failed_frame=failed_frame)
+                result.update(batch_commands=batch,tx_timeline=tx_timeline,gap_ms=gap_ms,tx_error=tx_error,failed_frame=failed_frame,tx_failures=tx_failures,pulse_mode=pulse_mode)
+                if session is not None:
+                    with self.lock: self.sweep['consecutive_tx_errors']=consecutive
+                if pulse_mode and capture is not None:
+                    result.update(capture.pulse_diagnostics())
+                    result['optical_alignment']='approximate; missed pulses or variable RTSP delay can shift correspondence; entire attempted range is candidate'
                 result['attempted_range']=[tx_timeline[0]['command'].split()[1],tx_timeline[-1]['command'].split()[1]] if tx_timeline else []
             if session is not None: result['background']=self.sweep.get('background')
             if off_status is not None: result['can_at_led_off']=off_status
             if capture is not None: result['marker']=capture.diagnostics()
             result['rx_overflow_seen']=any(self.rx_overflow(result.get(k,{}) or {}) for k in ('can_before','can_after_test','can_at_led_off','can_after_cleanup'))
             if session is not None:
-                warning=self.can_trial_warning(fields,result.get('can_after_cleanup',{}))
+                warning=self.can_trial_warning(fields,result.get('can_after_cleanup',{}),tx_failures if tolerant else 0,tolerant)
                 if warning: result['can_warning']=warning
             try: self.append_result(result)
             except OSError as e: result['save_warning']='Could not save result metadata: '+str(e)
