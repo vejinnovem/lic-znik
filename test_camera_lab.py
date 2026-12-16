@@ -1,5 +1,5 @@
 import tempfile, unittest, time, json, pathlib
-from camera_lab import CameraLab
+from camera_lab import CameraLab, PeakCapture
 
 class CameraLabTests(unittest.TestCase):
     def test_rtsp_url(self):
@@ -63,6 +63,48 @@ class CameraLabTests(unittest.TestCase):
             lab.disconnect()
             self.assertEqual(lab.snapshot()['camera'],'Disconnected')
             with self.assertRaises(ValueError): lab.connect('http://example.test/')
+
+    def test_transient_exposure(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        base=np.zeros((100,100,3),dtype=np.uint8)
+        regions={'led':[0,0,.1,.1],'rpm':[.1,.1,.8,.8]}
+        cap=PeakCapture(base,regions,0,20,10)
+        before=base.copy()
+        before[30:40,30:40]=255
+        cap.observe(before,10.5)  # Before marker: excluded.
+        lit=base.copy();lit[:10,:10]=255
+        cap.observe(lit,11)
+        transient=lit.copy();transient[40:50,40:50]=255
+        cap.observe(transient,11.1)
+        cap.observe(lit,11.2)  # Returns to baseline.
+        cap.mark_off();cap.observe(base,11.3)
+        peak,scores,region_peaks,frames,lag,bright,offset,exposure,heat=cap.result()
+        self.assertEqual(frames,3)
+        self.assertEqual(lag,1000)
+        self.assertEqual(offset,100)
+        self.assertGreater(exposure['rpm'],1)
+        self.assertTrue((peak[40:50,40:50]==255).all())
+        self.assertTrue(heat[40:50,40:50].any())
+        self.assertFalse(heat[:10,:10].any())
+        self.assertFalse(heat[30:40,30:40].any())
+
+    def test_exposure_union(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        base=np.zeros((100,100,3),dtype=np.uint8)
+        cap=PeakCapture(base,{'led':[0,0,.1,.1],'rpm':[.1,.1,.8,.8]},0,20,10)
+        for i in range(3):
+            frame=base.copy();frame[:10,:10]=255
+            frame[20:25,20+i*10:25+i*10]=255
+            cap.observe(frame,11+i*.1)
+        cap.mark_off();cap.observe(base,12)
+        _,scores,_,_,_,_,_,exposure,_=cap.result()
+        self.assertGreater(exposure['rpm'],scores['rpm']['changed_pct'])
 
     def test_synthetic_led(self):
         try: import numpy as np
