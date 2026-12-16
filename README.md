@@ -1,4 +1,4 @@
-# lic-znik v0.14.0
+# lic-znik v0.15.0
 
 Use physical automotive instrument clusters with driving simulators. First supported profile: BMW E90 diesel UK (mph), Arduino Leonardo + Seeed CAN-BUS Shield V2 (MCP2515, 16 MHz, CS D9, 100 kb/s). First game integration: BeamNG.drive (OutGauge + optional Lua extension). For simulator setups only; do not connect this project to an operational vehicle.
 
@@ -31,11 +31,24 @@ Serial commands (115200 baud, newline terminated):
 
 Valid LED commands return OK; invalid ones return ERR. Pulse timing is non-blocking and subject to normal loop scheduling jitter. LED commands work independently of CAN initialisation and send no CAN frames themselves.
 
-For future camera software, continuously decode the camera stream, run the intended isolated-cluster test, wait for the intended settling interval, then send CAMLED 1. Detect the actual rising edge in the image and save that frame or subsequent frames. Keep the test state stable until capture is confirmed, send CAMLED 0, and wait for the observed falling edge before starting another test. Mask the LED region from cluster difference detection. Use CAMLED PULSE 2000 for calibration; time out if the stream stalls. The camera capture application is not included in this change.
+For future camera software, continuously decode the camera stream, run the intended isolated-cluster test, wait for the intended settling interval, then send CAMLED 1. Detect the actual rising edge in the image and save that frame or subsequent frames. Keep the test state stable until capture is confirmed, send CAMLED 0, and wait for the observed falling edge before starting another test. Mask the LED region from cluster difference detection. Use CAMLED PULSE 2000 for calibration; time out if the stream stalls. Discovery Lab now provides the controlled camera capture described below. Automatic CAN scanning is not implemented.
 
 Use the existing manual serial command interface or POST /api/commands with JSON {"commands":["CAMLED PULSE 2000"]}. Queue acceptance is not a firmware acknowledgement; manual commands may stop active telemetry. Close the server before accessing COM directly.
 
 Smoke test after flashing: check LED off at startup, CAMLED 1/0, STATUS, CAMLED PULSE 2000, STOP during a pulse, invalid CAMLED 2 and CAMLED PULSE 0, and normal CAN operation. Hardware testing is still required.
+
+## Discovery Lab (RTSP)
+
+1. Update to the branch containing Discovery Lab; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
+2. Run CAMERA.bat once to install optional OpenCV (headless, FFmpeg backend), then restart lic-znik via START.bat. Existing simulator usage does not require OpenCV.
+3. Connect the real COM port, stop BeamNG telemetry and any demo, and wait for the serial queue to drain. Open the Discovery Lab tab.
+4. Enter the camera's RTSP URL (including credentials if needed), connect and wait for Live. Credentials are not saved by lic-znik. Keep the camera and lighting fixed. Prefer a low-latency substream and disable automatic exposure if possible.
+5. Turn the LED on manually, choose Sync LED, and drag a tight rectangle around it. Turn the LED off and wait for it to be visibly off. Mark RPM, speed, fuel, LCD, lights and any other regions. Regions are stored as normalised rectangles in this browser; re-mark them when changing camera placement.
+6. Confirm the isolated bench-cluster checkbox. Run Calibrate. The test records an LED-off baseline, sends a bounded pulse, observes the rising and falling edge, then shows latency, before/after/difference images and ROI change scores. Repeat calibration to check jitter. Latency includes serial command handling and video pipeline, not just network latency.
+7. For the first E90 test, use RPM 2000, with a settling interval of 1000 ms, after confirming ignition is on and the cluster is in NORMAL. The lab records baseline, sends the command, waits, then illuminates the marker and saves the observed frame. RPM is restored afterwards. Try HIGHBEAM 1 for a warning lamp test. A single raw TX frame can also be tested; firmware-reserved and diagnostic-range identifiers are rejected. The result is a visual comparison, not definitive proof of a signal mapping.
+8. Cancel a test if necessary. The LED pulse is firmware-bounded and the lab attempts to switch off the LED and restore supported controls. A cleanup warning means manual verification is required. Other serial controls and server restart are blocked during a test.
+
+Results are stored in the user's E90Control/discovery directory (on Windows, %LOCALAPPDATA%/E90Control/discovery), each with before.png, after.png, diff.png and result.json. This version displays the most recent result; saved files remain after restart. Camera latency is limited by the ten-second edge timeouts; streams that stall or exceed that delay fail rather than associate the wrong frame. A raw TX command is single-shot, not a periodic sender or a blind scanner. Normal simulator functionality and existing CAN Lab remain available outside active Discovery tests. Camera and hardware smoke tests are still required.
 
 ## Web installation and maintenance
 
