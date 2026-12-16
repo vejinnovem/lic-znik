@@ -2,7 +2,7 @@
 (() => {
   const el=id=>document.getElementById('disc'+id);
   const canvas=el('Canvas'),ctx=canvas.getContext('2d');
-  let regions={},picture=null,drag=null,working=false,lastResult='',lastSeq=-1,busy=false;
+  let regions=Object.create(null),picture=null,drag=null,working=false,lastResult='',lastSeq=-1,busy=false;
   try { const v=JSON.parse(localStorage.getItem('licznik.discovery.rois.v1')||'{}');
     if(v&&typeof v==='object'&&!Array.isArray(v)) for(const [k,a] of Object.entries(v)) {
       if(/^[A-Za-z0-9 _-]{1,40}$/.test(k)&&Array.isArray(a)&&a.length===4&&a.every(Number.isFinite)&&a.every(n=>n>=0&&n<=1)&&a[2]>=.005&&a[3]>=.005&&a[0]+a[2]<=1.000001&&a[1]+a[3]<=1.000001) regions[k]=a;
@@ -50,7 +50,7 @@
   canvas.addEventListener('pointercancel',()=>{drag=null;redraw();});
   el('Region').onchange=()=>{el('Custom').hidden=el('Region').value!=='custom';};
   el('Remove').onclick=()=>{if(!working){delete regions[name()];save();}};
-  el('Reset').onclick=()=>{if(!working&&confirm('Clear all marked regions?')){regions={};save();}};
+  el('Reset').onclick=()=>{if(!working&&confirm('Clear all marked regions?')){regions=Object.create(null);save();}};
   el('Connect').onclick=()=>perform(async()=>{
     await request('connect',{url:el('Url').value.trim()});el('Url').value='';picture=null;lastSeq=-1;redraw();el('Progress').textContent='Connecting camera…';
   });
@@ -84,10 +84,10 @@
       if(s.result){
         if(s.busy)el('Progress').textContent=s.result.stage||'Running';
         else {
-          el('Progress').textContent=s.result.state==='Done'?'Test completed':(s.result.error||s.result.state);
-          if(s.result.cleanup_warning)el('Progress').textContent+=' · '+s.result.cleanup_warning;
           const signature=JSON.stringify(s.result);
           if(signature!==lastResult){
+            el('Progress').textContent=s.result.state==='Done'?'Test completed':(s.result.error||s.result.state);
+            if(s.result.cleanup_warning)el('Progress').textContent+=' · '+s.result.cleanup_warning;
             lastResult=signature;
             el('Result').textContent=JSON.stringify(s.result,null,2);
             for(const [id,n] of [['Before','before'],['After','after'],['Diff','diff']]){
