@@ -16,6 +16,8 @@ class CameraLab:
         self.busy=False
         self.cancel=threading.Event()
         self.result=None
+        self.sweep=None
+        self.sweep_hits=[]
 
     @staticmethod
     def normalize_url(url):
@@ -85,7 +87,7 @@ class CameraLab:
 
     def snapshot(self):
         with self.lock:
-            return dict(camera=self.state,seq=self.seq,age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,busy=self.busy,result=self.result)
+            return dict(camera=self.state,seq=self.seq,age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,busy=self.busy,result=self.result,sweep=dict(self.sweep) if self.sweep else None)
 
     def latest(self):
         with self.lock:
@@ -160,7 +162,6 @@ class CameraLab:
         threshold=data.get('threshold',20)
         if type(settle) is not int or not 0<=settle<=5000 or type(threshold) is not int or not 3<=threshold<=150:
             raise ValueError('Invalid settle time or brightness threshold.')
-        if data.get('bench') is not True: raise ValueError('Confirm isolated bench cluster.')
         with bridge.lock:
             with self.lock:
                 if self.busy: raise ValueError('Test already running.')
@@ -170,14 +171,107 @@ class CameraLab:
                 bridge.lab_active=True
                 self.busy=True
                 self.cancel.clear()
+                self.sweep=None
+                self.sweep_hits=[]
                 self.result={'state':'Running','stage':'Preparing'}
                 g=self.generation
         threading.Thread(target=self.run,args=(bridge,cmd,regions,settle,threshold,g),daemon=True).start()
 
+    @classmethod
+    def sweep_plan(cls, data):
+        first,last=data.get('first'),data.get('last')
+        patterns=data.get('patterns')
+        if not isinstance(first,str) or not isinstance(last,str) or not re.fullmatch(r'[0-9A-Fa-f]{1,3}',first) or not re.fullmatch(r'[0-9A-Fa-f]{1,3}',last):
+            raise ValueError('Enter hexadecimal start/end IDs.')
+        first,last=int(first,16),int(last,16)
+        if not 0<=first<=last<=0x6FF: raise ValueError('Use IDs 000–6FF.')
+        if not isinstance(patterns,list) or not 1<=len(patterns)<=32: raise ValueError('Enter 1–32 payload patterns.')
+        clean=[]
+        for p in patterns:
+            if not isinstance(p,str): raise ValueError('Invalid payload.')
+            p=' '.join(p.upper().split())
+            if not re.fullmatch(r'[0-9A-F]{2}( [0-9A-F]{2}){0,7}',p): raise ValueError('Payload must contain 1–8 hex bytes.')
+            if p not in clean: clean.append(p)
+        commands=[]
+        for fid in range(first,last+1):
+            for p in clean:
+                try: commands.append(cls.command(f'TX {fid:03X} {p}'))
+                except ValueError: continue
+        if not commands: raise ValueError('No eligible CAN IDs in range.')
+        return commands
+
+    def start_sweep(self, bridge, data):
+        import cv2
+        regions=self.rois(data.get('rois'))
+        if len(regions)<2: raise ValueError('Mark at least one instrument region as well as LED.')
+        commands=self.sweep_plan(data)
+        settle=data.get('settle_ms',1000)
+        threshold=data.get('threshold',20)
+        minimum=data.get('minimum_pct',1.0)
+        hours=data.get('hours',4)
+        repeat=data.get('repeat_ms',0)
+        if type(settle) is not int or not 0<=settle<=5000 or type(threshold) is not int or not 3<=threshold<=150:
+            raise ValueError('Invalid settle time or LED threshold.')
+        if type(minimum) not in (int,float) or not .01<=minimum<=100 or type(hours) not in (int,float) or not .01<=hours<=24:
+            raise ValueError('Invalid change threshold or time limit.')
+        if type(repeat) is not int or not (repeat==0 or 100<=repeat<=1000): raise ValueError('Repeat: 0 or 100–1000 ms.')
+        with bridge.lock:
+            with self.lock:
+                if self.busy or not bridge.port or bridge.mock or bridge.beam.sock or bridge.demo or bridge.queue or bridge.maintenance:
+                    raise ValueError('Connect physical Arduino, stop telemetry/demo, and wait for queue to empty.')
+                self.latest()
+                bridge.lab_active=True
+                self.busy=True
+                self.cancel.clear()
+                self.sweep_hits=[]
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours)
+                self.result={'state':'Running','stage':'Preparing sweep'}
+                g=self.generation
+        threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat),daemon=True).start()
+
+    def run_sweep(self, bridge, commands, regions, settle, threshold, g, minimum, hours, repeat):
+        started=time.monotonic()
+        session=self.sweep['id']
+        final='Done'
+        try:
+            for cmd in commands:
+                if self.cancel.is_set(): final='Cancelled';break
+                if time.monotonic()-started>=hours*3600: final='Time limit reached';break
+                with self.lock: self.sweep['current']=cmd
+                result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat)
+                if result.get('state')!='Done':
+                    final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
+                    break
+                with self.lock:
+                    self.sweep['completed']+=1
+                    if result.get('images_saved'):
+                        self.sweep_hits.append(result)
+                        self.sweep['hits']=len(self.sweep_hits)
+                    self.sweep['elapsed_s']=round(time.monotonic()-started,1)
+                if result.get('cleanup_warning') or result.get('save_warning'):
+                    final='Stopped: '+(result.get('cleanup_warning') or result.get('save_warning'));break
+            else:
+                final='Done'
+        except Exception as e:
+            final='Error: '+str(e)
+        finally:
+            with bridge.lock:
+                bridge.lab_active=False
+                with self.lock:
+                    self.sweep['state']=final
+                    self.sweep['current']=''
+                    self.sweep['elapsed_s']=round(time.monotonic()-started,1)
+                    self.busy=False
+                    self.result={'state':'Sweep finished','stage':final}
+
+    def sweep_feed(self, offset):
+        with self.lock:
+            return dict(session=self.sweep['id'] if self.sweep else None,offset=offset,results=self.sweep_hits[offset:offset+100])
+
     def stage(self, stage):
         with self.lock: self.result={'state':'Running','stage':stage}
 
-    def run(self, bridge, cmd, regions, settle, threshold, g):
+    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0):
         import cv2
         sent=False
         restore=None
@@ -208,7 +302,13 @@ class CameraLab:
                 sent=True
                 reply=bridge.lab_exchange(cmd,self.cancel)
             else: reply='Calibration only'
-            if self.cancel.wait(settle/1000): raise ValueError('Cancelled.')
+            until=time.monotonic()+settle/1000
+            next_tx=time.monotonic()+repeat/1000
+            while time.monotonic()<until:
+                if self.cancel.wait(min(.05,max(0,until-time.monotonic()))): raise ValueError('Cancelled.')
+                if repeat and time.monotonic()>=next_tx:
+                    bridge.lab_exchange(cmd,self.cancel)
+                    next_tx=time.monotonic()+repeat/1000
             self.stage('Waiting for optical rising edge')
             seq,_,frame=self.latest()
             if self.brightness(frame,regions['led'])>=low+threshold/2:
@@ -221,6 +321,9 @@ class CameraLab:
                 seq,stamp,frame=self.next_frame(seq,deadline,g)
                 bright=self.brightness(frame,regions['led'])
                 if bright>=low+threshold: break
+                if repeat and time.monotonic()>=next_tx:
+                    bridge.lab_exchange(cmd,self.cancel)
+                    next_tx=time.monotonic()+repeat/1000
             after=frame
             lag=round((stamp-start)*1000)
             self.stage('Waiting for optical falling edge')
@@ -244,11 +347,15 @@ class CameraLab:
             key=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=self.root/key
             folder.mkdir(parents=True)
-            for name,img in [('before',base),('after',after),('diff',diff)]:
-                ok,buf=cv2.imencode('.png',img)
-                if not ok: raise ValueError('Image encoding failed.')
-                (folder/(name+'.png')).write_bytes(buf.tobytes())
+            peak=max((d['changed_pct'] for d in scores.values()),default=0)
+            images_saved=session is None or peak>=minimum
+            if images_saved:
+                for name,img in [('before',base),('after',after),('diff',diff)]:
+                    ok,buf=cv2.imencode('.png',img)
+                    if not ok: raise ValueError('Image encoding failed.')
+                    (folder/(name+'.png')).write_bytes(buf.tobytes())
             result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold)
+            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat)
             (folder/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         except Exception as e:
             result=dict(state='Error',error=str(e),command=cmd)
@@ -272,11 +379,13 @@ class CameraLab:
                     tmp.replace(p)
                 except OSError:
                     result['save_warning']='Could not update result metadata.'
-            with bridge.lock:
-                bridge.lab_active=False
-                with self.lock:
-                    self.result=result
-                    self.busy=False
+            if session is None:
+                with bridge.lock:
+                    bridge.lab_active=False
+                    with self.lock:
+                        self.result=result
+                        self.busy=False
+        return result
 
     def history(self, limit=200):
         if not self.root.is_dir(): return []
@@ -285,7 +394,7 @@ class CameraLab:
             if not folder.is_dir() or not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',folder.name): continue
             try:
                 result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
-                if not isinstance(result,dict) or result.get('id')!=folder.name or result.get('state')!='Done': continue
+                if not isinstance(result,dict) or result.get('id')!=folder.name or result.get('state')!='Done' or result.get('images_saved') is False: continue
                 rows.append(result)
             except (OSError,ValueError): continue
             if len(rows)>=limit: break
