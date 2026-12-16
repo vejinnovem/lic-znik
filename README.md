@@ -15,7 +15,27 @@ On the Integrations tab, one button switches between Diesel / 1:1 (actual RPM li
 
 ## Flashing Arduino without the IDE
 
-Current firmware v0.4.1: `firmware/e90/e90.ino`, with a complete text copy in `E90_Serial_Lab_v041.txt`. If already installed, there is no need to flash again. Close the server and any serial monitor. Run `FLASH.bat`. If Arduino CLI is missing, the script can offer installation via winget (`winget install --id ArduinoSA.CLI --exact`). If PATH is not refreshed after installation, run FLASH.bat again. Select the Arduino Leonardo port and type YES to confirm. The tool installs the AVR core and `mcp_can@1.5.1`, compiles and uploads the sketch. Arduino CLI can automatically handle the Caterina reset and bootloader port. If the COM port changes after flashing, select the new port in the panel. Firmware is never flashed automatically during updates or startup. Testing on a physical board is still required.
+Current firmware v0.4.2: `firmware/e90/e90.ino`, with a complete text copy in `E90_Serial_Lab_v042.txt`. Firmware v0.4.1 remains compatible with simulator controls; flash v0.4.2 for camera synchronisation. Close the server and any serial monitor. Run `FLASH.bat`. If Arduino CLI is missing, the script can offer installation via winget (`winget install --id ArduinoSA.CLI --exact`). If PATH is not refreshed after installation, run FLASH.bat again. Select the Arduino Leonardo port and type YES to confirm. The tool installs the AVR core and `mcp_can@1.5.1`, compiles and uploads the sketch. Arduino CLI can automatically handle the Caterina reset and bootloader port. If the COM port changes after flashing, select the new port in the panel. Firmware is never flashed automatically during updates or startup. Testing on a physical board is still required.
+
+## Camera synchronisation (bench testing)
+
+Connect D6 through a 330 ohm series resistor to the LED anode and the LED cathode to D7 (or GND). D7 is held LOW as a dedicated LED return, not a general-purpose ground; D6 is active HIGH. Never short the pins together or use D2/D3: the shield routes its interrupt to D2 by default, optionally D3. Place the LED next to the cluster in the camera field of view, without illuminating the instruments.
+
+Serial commands (115200 baud, newline terminated):
+
+- `CAMLED 1`: switch on indefinitely, cancelling a pending pulse.
+- `CAMLED 0`: switch off, cancelling a pending pulse.
+- `CAMLED PULSE 2000`: switch on for 2000 ms; range 1–60000 ms. A new pulse restarts the timer.
+- `STATUS`: includes `CAMLED=0` or `CAMLED=1`.
+- `STOP`: also switches the LED off.
+
+Valid LED commands return OK; invalid ones return ERR. Pulse timing is non-blocking and subject to normal loop scheduling jitter. LED commands work independently of CAN initialisation and send no CAN frames themselves.
+
+For future camera software, continuously decode the camera stream, run the intended isolated-cluster test, wait for the intended settling interval, then send CAMLED 1. Detect the actual rising edge in the image and save that frame or subsequent frames. Keep the test state stable until capture is confirmed, send CAMLED 0, and wait for the observed falling edge before starting another test. Mask the LED region from cluster difference detection. Use CAMLED PULSE 2000 for calibration; time out if the stream stalls. The camera capture application is not included in this change.
+
+Use the existing manual serial command interface or POST /api/commands with JSON {"commands":["CAMLED PULSE 2000"]}. Queue acceptance is not a firmware acknowledgement; manual commands may stop active telemetry. Close the server before accessing COM directly.
+
+Smoke test after flashing: check LED off at startup, CAMLED 1/0, STATUS, CAMLED PULSE 2000, STOP during a pulse, invalid CAMLED 2 and CAMLED PULSE 0, and normal CAN operation. Hardware testing is still required.
 
 ## Web installation and maintenance
 
