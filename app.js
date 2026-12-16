@@ -94,4 +94,22 @@ async function restartOrUpdate(op){
   $('maintenanceResult').textContent='Server did not return. Check the START.bat console, then refresh this page.';maintenanceBusy=false;maintenanceButtons();
 }
 $('updateApp').onclick=()=>restartOrUpdate('update');$('restartApp').onclick=()=>restartOrUpdate('restart');
-getMaintenance();detectIntegration();
+function renderStorage(j){
+  $('storagePath').value=j.configured;
+  $('storagePath').placeholder=j.default;
+  $('storageActive').textContent='Active: '+j.active+' · Default: '+j.default;
+  $('storageResult').textContent=j.restart_required?'Saved. Restart server to use the new folder.':'Current storage is active.';
+}
+async function loadStorage(){
+  try{renderStorage(await maintenanceFetch('maintenance/storage'));$('storageSave').disabled=false;$('storageDefault').disabled=false;}
+  catch(e){$('storageResult').textContent=e.message;}
+}
+async function saveStorage(path){
+  $('storageSave').disabled=true;$('storageDefault').disabled=true;
+  try{if(!maintenanceInfo)maintenanceInfo=await maintenanceFetch('maintenance');renderStorage(await maintenanceFetch('maintenance/storage',{path}));}
+  catch(e){$('storageResult').textContent='Save failed: '+e.message;}
+  finally{$('storageSave').disabled=false;$('storageDefault').disabled=false;}
+}
+$('storageSave').onclick=()=>saveStorage($('storagePath').value.trim());
+$('storageDefault').onclick=()=>saveStorage('');
+getMaintenance();detectIntegration();loadStorage();
