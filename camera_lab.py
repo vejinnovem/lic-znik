@@ -2,6 +2,87 @@
 import json, os, pathlib, re, shutil, threading, time, uuid
 from urllib.parse import urlsplit
 
+class PeakCapture:
+    """Observe every decoded frame between optical marker edges."""
+    def __init__(self, base, regions, low, threshold, start):
+        self.base=base
+        self.regions=regions
+        self.low=low
+        self.threshold=threshold
+        self.start=start
+        self.lock=threading.Lock()
+        self.rise=None
+        self.fall=None
+        self.off_requested=False
+        self.led_on=None
+        self.best=None
+        self.best_key=(-1,-1)
+        self.best_scores={}
+        self.region_peaks={}
+        self.best_stamp=None
+        self.frames=0
+        self.error=None
+
+    def observe(self, frame, stamp):
+        import cv2
+        with self.lock:
+            if self.error or self.fall is not None: return
+            try:
+                if frame.shape!=self.base.shape: raise ValueError('Camera resolution changed.')
+                bright=CameraLab.brightness(frame,self.regions['led'])
+                if self.rise is None:
+                    if bright<self.low+self.threshold: return
+                    self.rise=stamp
+                    self.led_on=bright
+                if self.off_requested and bright<=self.low+self.threshold/2:
+                    self.fall=stamp
+                    # Include the falling-edge frame in the comparison.
+                scores={}
+                for name,box in self.regions.items():
+                    if name=='led': continue
+                    a=CameraLab.crop(self.base,box)
+                    b=CameraLab.crop(frame,box)
+                    d=cv2.absdiff(a,b).max(axis=2)
+                    # Mask LED even when another region overlaps it.
+                    h,w=frame.shape[:2]
+                    lx,ly,lw,lh=self.regions['led']
+                    x,y,_,_=box
+                    x0,y0=int(x*w),int(y*h)
+                    x1=max(0,int(lx*w)-x0);y1=max(0,int(ly*h)-y0)
+                    x2=min(d.shape[1],round((lx+lw)*w)-x0)
+                    y2=min(d.shape[0],round((ly+lh)*h)-y0)
+                    if x2>x1 and y2>y1: d[y1:y2,x1:x2]=0
+                    scores[name]=dict(mean=round(float(d.mean()),2),changed_pct=round(float((d>=25).mean()*100),2))
+                    previous=self.region_peaks.get(name,0)
+                    self.region_peaks[name]=max(previous,scores[name]['changed_pct'])
+                key=(max((v['changed_pct'] for v in scores.values()),default=0),
+                     max((v['mean'] for v in scores.values()),default=0))
+                self.frames+=1
+                if key>self.best_key:
+                    self.best_key=key
+                    self.best=frame.copy()
+                    self.best_scores=scores
+                    self.best_stamp=stamp
+            except Exception as e:
+                self.error=str(e)
+
+    def state(self):
+        with self.lock:
+            if self.error: raise ValueError(self.error)
+            return self.rise,self.fall
+
+    def mark_off(self):
+        with self.lock: self.off_requested=True
+
+    def result(self):
+        with self.lock:
+            if self.error: raise ValueError(self.error)
+            if self.best is None or self.rise is None or self.fall is None:
+                raise ValueError('Incomplete optical capture.')
+            return (self.best,self.best_scores,self.region_peaks,self.frames,
+                    round((self.rise-self.start)*1000), self.led_on,
+                    round((self.best_stamp-self.rise)*1000))
+
 class CameraLab:
     def __init__(self, root):
         self.root=pathlib.Path(root)
@@ -18,6 +99,7 @@ class CameraLab:
         self.result=None
         self.sweep=None
         self.sweep_hits=[]
+        self.capture=None
 
     @staticmethod
     def normalize_url(url):
@@ -66,8 +148,11 @@ class CameraLab:
                     self.seq+=1
                     self.frame=frame
                     self.when=time.monotonic()
+                    stamp=self.when
+                    capture=self.capture
                     self.state='Live'
                     self.condition.notify_all()
+                if capture is not None: capture.observe(frame,stamp)
         except Exception:
             with self.condition:
                 if g==self.generation:
@@ -307,6 +392,7 @@ class CameraLab:
         sent=False
         restore=None
         result=None
+        capture=None
         try:
             status=bridge.lab_exchange('STATUS',self.cancel)
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
@@ -329,53 +415,54 @@ class CameraLab:
             base=frame
             low=sum(values[-3:])/3
             if max(values[-3:])-min(values[-3:])>threshold/2: raise ValueError('LED baseline unstable.')
+            self.stage('Starting optical observation')
+            start=time.monotonic()
+            capture=PeakCapture(base,regions,low,threshold,start)
+            with self.lock: self.capture=capture
+            # The physical LED starts before the first TX. The reader scores
+            # each frame continuously, even while the serial thread waits.
+            bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
             if cmd!='CALIBRATE':
-                self.stage('Sending test command')
+                self.stage('Sending test command / observing all frames')
                 sent=True
                 reply=bridge.lab_exchange(cmd,self.cancel)
             else: reply='Calibration only'
             until=time.monotonic()+settle/1000
             next_tx=time.monotonic()+repeat/1000
-            while time.monotonic()<until:
-                if self.cancel.wait(min(.05,max(0,until-time.monotonic()))): raise ValueError('Cancelled.')
-                if repeat and time.monotonic()>=next_tx:
-                    bridge.lab_exchange(cmd,self.cancel)
-                    next_tx=time.monotonic()+repeat/1000
-            self.stage('Waiting for optical rising edge')
-            seq,_,frame=self.latest()
-            if self.brightness(frame,regions['led'])>=low+threshold/2:
-                raise ValueError('LED region changed before marker. Tighten ROI or adjust exposure.')
-            start=time.monotonic()
-            bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
             deadline=start+10
-            # Use the last frame sequence before the marker command.
             while True:
-                seq,stamp,frame=self.next_frame(seq,deadline,g)
-                bright=self.brightness(frame,regions['led'])
-                if bright>=low+threshold: break
-                if repeat and time.monotonic()>=next_tx:
+                rise,fall=capture.state()
+                now=time.monotonic()
+                if now>=deadline: raise ValueError('Camera/marker rising edge timeout.')
+                if self.cancel.is_set(): raise ValueError('Cancelled.')
+                with self.lock:
+                    if g!=self.generation or self.state!='Live' or now-self.when>3:
+                        raise ValueError('Camera disconnected or stalled.')
+                if now>=until and rise is not None: break
+                if repeat and cmd!='CALIBRATE' and now>=next_tx:
                     bridge.lab_exchange(cmd,self.cancel)
                     next_tx=time.monotonic()+repeat/1000
-            after=frame
-            lag=round((stamp-start)*1000)
-            self.stage('Waiting for optical falling edge')
+                self.cancel.wait(.01)
+            self.stage('Waiting for optical falling edge / scoring remaining frames')
+            capture.mark_off()
             bridge.lab_exchange('CAMLED 0',self.cancel)
             deadline=time.monotonic()+10
             while True:
-                seq,_,frame=self.next_frame(seq,deadline,g)
-                if self.brightness(frame,regions['led'])<=low+threshold/2: break
-            if after.shape!=base.shape: raise ValueError('Camera resolution changed.')
-            self.stage('Saving result')
-            scores={}
+                rise,fall=capture.state()
+                if fall is not None: break
+                if self.cancel.is_set(): raise ValueError('Cancelled.')
+                if time.monotonic()>=deadline: raise ValueError('Camera/marker falling edge timeout.')
+                with self.lock:
+                    if g!=self.generation or self.state!='Live' or time.monotonic()-self.when>3:
+                        raise ValueError('Camera disconnected or stalled.')
+                self.cancel.wait(.01)
+            after,scores,region_peaks,frames,lag,bright,peak_offset=capture.result()
+            with self.lock: self.capture=None
+            self.stage('Saving peak reaction')
             diff=cv2.absdiff(base,after).max(axis=2)
-            # Ignore marker even if another ROI overlaps it.
             h,w=diff.shape
             x,y,a,b=regions['led']
             diff[int(y*h):min(h,round((y+b)*h)),int(x*w):min(w,round((x+a)*w))]=0
-            for name,box in regions.items():
-                if name=='led': continue
-                d=self.crop(diff,box)
-                scores[name]=dict(mean=round(float(d.mean()),2),changed_pct=round(float((d>=25).mean()*100),2))
             key=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
             folder=self.root/key
             folder.mkdir(parents=True)
@@ -387,11 +474,12 @@ class CameraLab:
                     if not ok: raise ValueError('Image encoding failed.')
                     (folder/(name+'.png')).write_bytes(buf.tobytes())
             result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold)
-            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'))
+            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-peak',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks)
             (folder/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         except Exception as e:
             result=dict(state='Error',error=str(e),command=cmd)
         finally:
+            with self.lock: self.capture=None
             cleanup=[]
             # STATUS is a serial ordering barrier after an interrupted command.
             try: bridge.lab_exchange('STATUS',threading.Event())
