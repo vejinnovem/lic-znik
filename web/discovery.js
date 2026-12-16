@@ -102,7 +102,7 @@
     const card=document.createElement('article');card.className='discSweepRow';
     const title=document.createElement('div');title.className='discSweepTitle';
     const scores=Object.entries(r.scores||{}).sort((a,b)=>b[1].changed_pct-a[1].changed_pct);
-    title.textContent=r.command+' · '+r.latency_ms+' ms · '+(r.frames_analyzed==null?'':r.frames_analyzed+' frames · exposure '+r.exposure_changed_pct+'% · ')+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
+    title.textContent=(r.trial_kind==='control'||r.command==='CALIBRATE'?'CONTROL — no test frame · ':'')+r.command+' · '+r.latency_ms+' ms · '+(r.frames_analyzed==null?'':r.frames_analyzed+' frames · exposure '+r.exposure_changed_pct+'% · ')+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
     card.append(title);
     const grid=document.createElement('div');grid.className='discResults';
     for(const [label,name] of [['Before','before'],[r.heat_saved?'Peak reaction':'Marker detected','after'],[r.heat_saved?'Change exposure':'Absolute difference',r.heat_saved?'heat':'diff']]){
@@ -121,8 +121,8 @@
     el('SweepProgress').max=Math.max(1,sw.total);el('SweepProgress').value=sw.completed;
     const elapsed=sw.elapsed_s||0;
     const remaining=sw.state==='Running'&&sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
-    el('SweepStatus').textContent=sw.state+' · '+(sw.mode||'cold')+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:sw.failed_command?' · failed: '+sw.failed_command:'');
-    el('Assessment').textContent=(sw.profile_verified?'E90 background verified. ':sw.quiet_verified?'Background CAN verified quiet. ':'Background verification pending. ')+('control '+(sw.control_completed||0)+'/'+(sw.control_total||0)+'; candidates '+(sw.control_hits||0)+'; max '+(sw.control_max_pct||0)+'%. Raw '+(sw.raw_completed||0)+'. ')+(sw.can_warning?'CAN: '+sw.can_warning+'. ':'')+(sw.rx_overflow_seen?'RX buffer overflow flagged (possibly latched); received-frame log may be incomplete. ':'')+(sw.health_stop?sw.health_stop+' ':'')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
+    el('SweepStatus').textContent=sw.state+' · '+(sw.mode||'cold')+' · '+sw.completed+'/'+sw.total+' · '+(sw.raw_hits??sw.hits)+' raw candidates · '+(sw.control_hits||0)+' control candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:sw.failed_command?' · failed: '+sw.failed_command:'');
+    el('Assessment').textContent=(sw.profile_verified?'E90 background verified. ':sw.quiet_verified?'Background CAN verified quiet. ':'Background verification pending. ')+('control '+(sw.control_completed||0)+'/'+(sw.control_total||0)+'; candidates '+(sw.control_hits||0)+'; max '+(sw.control_max_pct||0)+'%. Raw '+(sw.raw_completed||0)+'. ')+(sw.control_warning?sw.control_warning+' ':'')+(sw.can_warning?'CAN: '+sw.can_warning+'. ':'')+(sw.rx_overflow_seen?'RX buffer overflow flagged (possibly latched); received-frame log may be incomplete. ':'')+(sw.health_stop?sw.health_stop+' ':'')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
     if(galleryOffset<sw.hits){
       const f=await api('discovery/sweep/feed?offset='+galleryOffset);
       if(f.session===gallerySession){for(const r of f.results)addGallery(r);galleryOffset+=f.results.length;}
@@ -131,7 +131,7 @@
   el('Sweep').onclick=()=>perform(async()=>{
     for(const id of ['Settle','Threshold','Hours','Minimum','Baseline','QuietWait','Controls'])if(!el(id).reportValidity())return;
     if(!regions.led||Object.keys(regions).length<2)throw Error('Mark LED and at least one instrument region first.');
-    const data={mode:el('Mode').value,controls:Number(el('Controls').value),first:el('First').value.trim(),last:el('Last').value.trim(),patterns:el('Patterns').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),hours:Number(el('Hours').value),minimum_pct:Number(el('Minimum').value),repeat_ms:Number(el('Repeat').value),baseline_ms:Number(el('Baseline').value),quiet_s:Number(el('QuietWait').value),settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value),rois:regions};
+    const data={mode:el('Mode').value,controls:Number(el('Controls').value),strict_controls:el('StrictControls').checked,first:el('First').value.trim(),last:el('Last').value.trim(),patterns:el('Patterns').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),hours:Number(el('Hours').value),minimum_pct:Number(el('Minimum').value),repeat_ms:Number(el('Repeat').value),baseline_ms:Number(el('Baseline').value),quiet_s:Number(el('QuietWait').value),settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value),rois:regions};
     if(!data.mode.startsWith('control-')&&!confirm('Start experimental CAN sweep on an isolated bench cluster? Unknown frames can cause persistent changes.'))return;
     await request('sweep',data);working=true;gallerySession=null;gallerySaved=false;el('SweepStatus').textContent='Starting sweep…';
   });
@@ -196,7 +196,7 @@
       el('Cancel').disabled=!working;
       el('Quiet').disabled=working;el('Reference').disabled=working||!state.connected;
       el('CanMode').textContent=state.connected?('Firmware: BASE_TX='+ (state.status?.BASE_TX??'?')+' · '+(state.status?.BASE_TX==='0'?'built-in CAN stopped':state.status?.BASE_TX==='1'?'background CAN active':'awaiting status')+' · TX_OK='+ (state.status?.TX_OK??'?')+' · EFLG='+ (state.status?.EFLG??'?')):'Arduino not connected';
-      el('Mode').disabled=working;el('Controls').disabled=working;el('Sweep').disabled=working;el('SweepStop').disabled=!working||s.sweep?.state!=='Running';el('GallerySaved').disabled=working;
+      el('Mode').disabled=working;el('Controls').disabled=working;el('StrictControls').disabled=working;el('Sweep').disabled=working;el('SweepStop').disabled=!working||s.sweep?.state!=='Running';el('GallerySaved').disabled=working;
       await updateSweep(s.sweep);
       if(s.result){
         if(s.busy)el('Progress').textContent=s.result.stage||'Running';
