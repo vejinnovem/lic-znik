@@ -348,6 +348,11 @@ class CameraLab:
         if not commands: raise ValueError('No eligible CAN IDs in range.')
         return commands
 
+    @staticmethod
+    def rapid_groups(commands, size):
+        if type(size) is not int or not 2<=size<=32: raise ValueError('Rapid block: 2–32 frames.')
+        return [commands[i:i+size] for i in range(0,len(commands),size)]
+
     def start_sweep(self, bridge, data):
         import cv2
         regions=self.rois(data.get('rois'))
@@ -357,6 +362,15 @@ class CameraLab:
         controls=data.get('controls',3)
         strict_controls=data.get('strict_controls',False)
         if type(strict_controls) is not bool: raise ValueError('Invalid strict control setting.')
+        rapid=data.get('rapid',False)
+        block_size=data.get('block_size',16)
+        gap_ms=data.get('gap_ms',50)
+        if type(rapid) is not bool: raise ValueError('Invalid rapid mode.')
+        if type(gap_ms) is not int or not 25<=gap_ms<=100: raise ValueError('Rapid spacing: 25–100 ms.')
+        if type(block_size) is not int or not 2<=block_size<=32: raise ValueError('Rapid block: 2–32 frames.')
+        if mode.startswith('control-'): rapid=False
+        planned_raw=0 if mode.startswith('control-') else len(commands)
+        if rapid: commands=self.rapid_groups(commands,block_size)
         if not mode.startswith('control-'): commands=['CALIBRATE']*controls+commands
         profile=mode in ('profile','control-profile')
         settle=data.get('settle_ms',1000)
@@ -383,7 +397,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={})
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,raw_frames_attempted=0,raw_frames_ok=0)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -476,8 +490,18 @@ class CameraLab:
                 self.ensure_storage()
                 if shutil.disk_usage(self.root).free<512*1024*1024:
                     final='Stopped: less than 512 MiB free disk space';break
-                with self.lock: self.sweep['current']=cmd
-                result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat,baseline if self.sweep['completed'] else max(baseline,2000))
+                batch=cmd if isinstance(cmd,list) else None
+                label=('RAPID '+batch[0].split()[1]+'–'+batch[-1].split()[1]+' ('+str(len(batch))+' frames)') if batch else cmd
+                with self.lock: self.sweep['current']=label
+                result=self.run(bridge,label,regions,settle,threshold,g,session,minimum,0 if batch else repeat,baseline if self.sweep['completed'] else max(baseline,2000),batch=batch,gap_ms=self.sweep['gap_ms'])
+                if batch:
+                    with self.lock:
+                        self.sweep['raw_frames_attempted']+=len(result.get('tx_timeline',[]))
+                        self.sweep['raw_frames_ok']+=sum(1 for x in result.get('tx_timeline',[]) if x.get('reply')=='TX RESULT=0')
+                elif cmd!='CALIBRATE' and result.get('state')=='Done':
+                    with self.lock:
+                        self.sweep['raw_frames_attempted']+=1
+                        self.sweep['raw_frames_ok']+=1
                 if result.get('rx_overflow_seen'):
                     with self.lock: self.sweep['rx_overflow_seen']=True
                 warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}))
@@ -485,7 +509,7 @@ class CameraLab:
                     with self.lock: self.sweep['can_warning']=warning
                     if not controls_only: health_failed=True
                 if result.get('state')!='Done':
-                    with self.lock: self.sweep['failed_command']=cmd; self.sweep['failed_result']=result
+                    with self.lock: self.sweep['failed_command']=label; self.sweep['failed_result']=result
                     final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
                     break
                 with self.lock:
@@ -511,6 +535,10 @@ class CameraLab:
                     self.sweep['seconds_per_test']=round(self.sweep['elapsed_s']/n,2)
                     raw=self.sweep['raw_completed']; raw_hits=self.sweep['raw_hits']
                     self.sweep['assessment']=('Very few visual responses: possible missing wake/keepalive, wrong payload/DLC, or threshold; not proof of sleep.' if raw>=100 and raw_hits/raw<=.01 else 'Visual candidates only; no proof of accepted signals.')
+                if result.get('tx_error'):
+                    health_failed=True
+                    with self.lock: self.sweep['failed_command']=result.get('failed_frame',label); self.sweep['failed_result']=result
+                    final='Stopped: '+result['tx_error'];break
                 if health_failed:
                     final='Stopped: '+warning;break
                 if cmd=='CALIBRATE' and self.sweep['control_completed']==self.sweep['control_total']:
@@ -556,7 +584,7 @@ class CameraLab:
     def stage(self, stage):
         with self.lock: self.result={'state':'Running','stage':stage}
 
-    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0, baseline=2000):
+    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0, baseline=2000, batch=None, gap_ms=50):
         import cv2
         sent=False
         restore=None
@@ -566,6 +594,9 @@ class CameraLab:
         fields={}
         reply=None
         off_status=None
+        tx_timeline=[]
+        tx_error=None
+        failed_frame=None
         try:
             status=bridge.lab_exchange('STATUS',self.cancel)
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
@@ -601,7 +632,30 @@ class CameraLab:
             # Optical lead: allow the camera at least a frame to see the LED
             # before the cluster can react (without waiting for network latency).
             if self.cancel.wait(.15): raise ValueError('Cancelled.')
-            if cmd!='CALIBRATE':
+            if batch:
+                self.stage('Sending rapid block / observing all frames')
+                for i,frame_cmd in enumerate(batch):
+                    if self.cancel.is_set(): raise ValueError('Cancelled.')
+                    if time.monotonic()-start>=8: raise ValueError('Rapid block time budget exceeded.')
+                    with self.lock:
+                        if g!=self.generation or self.state!='Live' or time.monotonic()-self.when>3:
+                            raise ValueError('Camera disconnected or stalled.')
+                    entry=dict(command=frame_cmd,offset_ms=round((time.monotonic()-start)*1000))
+                    tx_timeline.append(entry)
+                    sent=True
+                    try:
+                        entry['reply']=bridge.lab_exchange(frame_cmd,self.cancel)
+                    except ValueError as e:
+                        if self.cancel.is_set(): raise
+                        # Stop this block but finish optical capture, preserving any
+                        # reaction that preceded or accompanied loss of communication.
+                        tx_error=str(e); failed_frame=frame_cmd; entry['error']=tx_error
+                        entry['end_ms']=round((time.monotonic()-start)*1000)
+                        break
+                    entry['end_ms']=round((time.monotonic()-start)*1000)
+                    if i+1<len(batch) and self.cancel.wait(gap_ms/1000): raise ValueError('Cancelled.')
+                reply='Rapid block'
+            elif cmd!='CALIBRATE':
                 self.stage('Sending test command / observing all frames')
                 sent=True
                 reply=bridge.lab_exchange(cmd,self.cancel)
@@ -673,7 +727,10 @@ class CameraLab:
             except Exception: cleanup.append('LED off verification')
             if cleanup: result['cleanup_warning']='Could not confirm: '+', '.join(cleanup)+'. Check Arduino manually.'
             result['can_before']=fields
-            result['trial_kind']='control' if cmd=='CALIBRATE' else 'test'
+            result['trial_kind']='control' if cmd=='CALIBRATE' else 'rapid' if batch else 'test'
+            if batch:
+                result.update(batch_commands=batch,tx_timeline=tx_timeline,gap_ms=gap_ms,tx_error=tx_error,failed_frame=failed_frame)
+                result['attempted_range']=[tx_timeline[0]['command'].split()[1],tx_timeline[-1]['command'].split()[1]] if tx_timeline else []
             if session is not None: result['background']=self.sweep.get('background')
             if off_status is not None: result['can_at_led_off']=off_status
             if capture is not None: result['marker']=capture.diagnostics()

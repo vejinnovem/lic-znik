@@ -72,6 +72,13 @@ class CameraLabTests(unittest.TestCase):
         self.assertEqual(CameraLab.sweep_plan({'mode':'control-cold','controls':2}),['CALIBRATE']*2)
         with self.assertRaises(ValueError): CameraLab.sweep_plan({'mode':'control-cold','controls':0})
 
+    def test_rapid_groups(self):
+        commands=['TX 000 00','TX 000 FF','TX 001 00','TX 001 FF','TX 002 00']
+        self.assertEqual(CameraLab.rapid_groups(commands,2),[commands[:2],commands[2:4],commands[4:]])
+        self.assertEqual(CameraLab.rapid_groups(commands,32),[commands])
+        with self.assertRaises(ValueError): CameraLab.rapid_groups(commands,33)
+        with self.assertRaises(ValueError): CameraLab.rapid_groups(commands,1)
+
     def test_control_advisory(self):
         sweep=dict(mode='profile',minimum_pct=3.5,control_hits=1,control_max_pct=27.18,control_region_max={'temperature':27.18,'rpm':0.38},strict_controls=False)
         warning,stop=CameraLab.control_assessment(sweep)
