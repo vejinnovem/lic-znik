@@ -20,6 +20,24 @@ class CameraLabTests(unittest.TestCase):
             self.assertEqual(len(lab.history()),2)
             self.assertEqual(lab.history(1)[0]['id'],'20261216-110500-12345678')
 
+    def test_sweep_plan(self):
+        plan=CameraLab.sweep_plan({'first':'0A9','last':'0AB','patterns':['00','FF','00']})
+        self.assertEqual(plan,['TX 0A9 00','TX 0A9 FF','TX 0AB 00','TX 0AB FF'])
+        for bad in ({'first':'700','last':'7FF','patterns':['00']},{'first':'100','last':'0FF','patterns':['00']},{'first':'000','last':'001','patterns':['GG']}):
+            with self.assertRaises(ValueError): CameraLab.sweep_plan(bad)
+
+    def test_optical_timeout_with_fresh_frame(self):
+        try: import numpy as np
+        except ImportError: self.skipTest('Optional camera dependency not installed')
+        with tempfile.TemporaryDirectory() as d:
+            lab=CameraLab(d)
+            lab.state='Live'
+            lab.frame=np.zeros((10,10,3),dtype=np.uint8)
+            lab.seq=1
+            lab.when=time.monotonic()
+            with self.assertRaisesRegex(ValueError,'timeout'):
+                lab.next_frame(0,time.monotonic()-1,lab.generation)
+
     def test_command_validation(self):
         for cmd in ('CALIBRATE','RPM 2000','HIGHBEAM 1','TX 335 00 48 58'):
             self.assertEqual(CameraLab.command(cmd.lower()),cmd)

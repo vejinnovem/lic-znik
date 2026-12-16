@@ -358,7 +358,14 @@ class Handler(BaseHTTPRequestHandler):
         u=urlparse(self.path)
         if u.path=='/api/maintenance': return self.respond(M.status())
         if u.path=='/api/discovery/state': return self.respond(LAB.snapshot())
-        if u.path=='/api/discovery/history': return self.respond({'results':LAB.history()})
+        if u.path=='/api/discovery/history':
+            try: offset=max(0,int(parse_qs(u.query).get('offset',['0'])[0]))
+            except ValueError: return self.respond({'error':'Invalid offset'},400)
+            return self.respond({'results':LAB.history(offset=offset)})
+        if u.path=='/api/discovery/sweep/feed':
+            try: offset=max(0,int(parse_qs(u.query).get('offset',['0'])[0]))
+            except ValueError: return self.respond({'error':'Invalid offset'},400)
+            return self.respond(LAB.sweep_feed(offset))
         if u.path=='/api/discovery/preview' or u.path.startswith('/api/discovery/image/'):
             try:
                 if u.path.endswith('/preview'): data,kind=LAB.jpeg(),'image/jpeg'
@@ -394,6 +401,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/discovery/connect': LAB.connect(j.get('url'))
                 elif path=='/api/discovery/disconnect': LAB.disconnect()
                 elif path=='/api/discovery/test': LAB.start(B,j)
+                elif path=='/api/discovery/sweep': LAB.start_sweep(B,j)
                 elif path=='/api/discovery/cancel': LAB.cancel.set()
                 elif path=='/api/discovery/led':
                     cmd=j.get('command')

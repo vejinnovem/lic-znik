@@ -78,15 +78,63 @@
   el('Rpm').onclick=()=>el('Command').value='RPM 2000';
   el('High').onclick=()=>el('Command').value='HIGHBEAM 1';
   el('Raw').onclick=()=>el('Command').value='TX 335 00 48 58';
-  async function run(cmd){if(!el('Bench').checked)throw Error('Confirm isolated bench cluster.');
+  async function run(cmd){
     if(!el('Settle').reportValidity()||!el('Threshold').reportValidity())return;
     if(!regions.led)throw Error('Mark the sync LED first.');
     if(cmd.startsWith('TX ')&&!confirm('Send this raw CAN frame to the isolated cluster? Effects are not necessarily reversible.'))return;
-    await request('test',{command:cmd,rois:regions,settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value),bench:true});working=true;el('Progress').textContent='Starting test…';
+    await request('test',{command:cmd,rois:regions,settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value)});working=true;el('Progress').textContent='Starting test…';
   }
   el('Run').onclick=()=>perform(()=>run(el('Command').value.trim().toUpperCase()));
   el('Calibrate').onclick=()=>perform(()=>run('CALIBRATE'));
   el('Cancel').onclick=()=>perform(()=>request('cancel'));
+  let gallerySession=null,galleryOffset=0,galleryIds=new Set(),gallerySaved=false;
+  function resetGallery(){el('Gallery').replaceChildren();galleryIds=new Set();}
+  function addGallery(r){
+    if(!r.id||galleryIds.has(r.id))return;
+    galleryIds.add(r.id);
+    const card=document.createElement('article');card.className='discSweepRow';
+    const title=document.createElement('div');title.className='discSweepTitle';
+    const scores=Object.entries(r.scores||{}).sort((a,b)=>b[1].changed_pct-a[1].changed_pct);
+    title.textContent=r.command+' · '+r.latency_ms+' ms · '+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
+    card.append(title);
+    const grid=document.createElement('div');grid.className='discResults';
+    for(const [label,name] of [['Before','before'],['Marker detected','after'],['Absolute difference','diff']]){
+      const fig=document.createElement('figure'),cap=document.createElement('figcaption'),a=document.createElement('a'),img=document.createElement('img');
+      const url='/api/discovery/image/'+r.id+'/'+name;
+      cap.textContent=label;a.href=url;a.target='_blank';a.rel='noopener';img.src=url;img.loading='lazy';img.decoding='async';img.alt=label; a.append(img);fig.append(cap,a);grid.append(fig);
+    }
+    card.append(grid);el('Gallery').append(card);
+  }
+  async function updateSweep(sw){
+    if(!sw)return;
+    if(gallerySession!==sw.id){gallerySession=sw.id;galleryOffset=0;gallerySaved=false;resetGallery();}
+    if(gallerySaved)return;
+    el('SweepProgress').max=Math.max(1,sw.total);el('SweepProgress').value=sw.completed;
+    const elapsed=sw.elapsed_s||0;
+    const remaining=sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
+    el('SweepStatus').textContent=sw.state+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:'');
+    if(galleryOffset<sw.hits){
+      const f=await api('discovery/sweep/feed?offset='+galleryOffset);
+      if(f.session===gallerySession){for(const r of f.results)addGallery(r);galleryOffset+=f.results.length;}
+    }
+  }
+  el('Sweep').onclick=()=>perform(async()=>{
+    for(const id of ['Settle','Threshold','Hours','Minimum'])if(!el(id).reportValidity())return;
+    if(!regions.led||Object.keys(regions).length<2)throw Error('Mark LED and at least one instrument region first.');
+    const data={first:el('First').value.trim(),last:el('Last').value.trim(),patterns:el('Patterns').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),hours:Number(el('Hours').value),minimum_pct:Number(el('Minimum').value),repeat_ms:Number(el('Repeat').value),settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value),rois:regions};
+    await request('sweep',data);working=true;gallerySession=null;gallerySaved=false;el('SweepStatus').textContent='Starting sweep…';
+  });
+  el('SweepStop').onclick=()=>perform(()=>request('cancel'));
+  el('GallerySaved').onclick=()=>perform(async()=>{
+    resetGallery();gallerySaved=true;
+    let offset=0;
+    while(true){
+      const j=await api('discovery/history?offset='+offset),rows=j.results||[];
+      for(const r of rows)addGallery(r);
+      el('SweepStatus').textContent='Saved image results: '+galleryIds.size;
+      offset+=rows.length;if(rows.length<200)break;
+    }
+  });
   function renderResult(result){
     el('Result').textContent=result?JSON.stringify(result,null,2):'No result.';
     el('Scores').replaceChildren();
@@ -131,6 +179,8 @@
       el('Status').textContent=s.camera+(s.age_ms===null?'':' · newest frame '+s.age_ms+' ms ago');
       for(const id of ['Connect','Disconnect','Run','Calibrate','LedOn','LedOff','LedPulse','Reset','Remove'])el(id).disabled=working;
       el('Cancel').disabled=!working;
+      el('Sweep').disabled=working;el('SweepStop').disabled=!working||s.sweep?.state!=='Running';el('GallerySaved').disabled=working;
+      await updateSweep(s.sweep);
       if(s.result){
         if(s.busy)el('Progress').textContent=s.result.stage||'Running';
         else {
@@ -140,7 +190,7 @@
             if(s.result.cleanup_warning)el('Progress').textContent+=' · '+s.result.cleanup_warning;
             lastResult=signature;
             newestResult=s.result;
-            if(s.result.state==='Done')await refreshHistory();
+            if(s.result.state==='Done'||s.result.state==='Sweep finished')await refreshHistory();
             else showSelected();
           }
         }

@@ -11,3 +11,7 @@
 .discResults img:not([src]){display:none}
 #discResult,#discProgress{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:850px){.discResults{grid-template-columns:1fr}nav{flex-wrap:wrap}}
+
+.discSweepRow{border-top:1px solid var(--line);margin-top:12px;padding-top:12px;content-visibility:auto;contain-intrinsic-size:auto 280px}
+.discSweepTitle{font-family:monospace;margin-bottom:8px;overflow-wrap:anywhere;color:var(--text)}
+#discPatterns{background:#111418;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;resize:vertical}
