@@ -1,6 +1,7 @@
 """Bench-only camera acquisition and optical marker test for lic-znik."""
 import json, os, pathlib, re, shutil, threading, time, uuid
 from urllib.parse import urlsplit
+from collections import deque
 
 class PeakCapture:
     """Observe decoded frames and accumulate a change exposure inside marked ROIs."""
@@ -37,6 +38,12 @@ class PeakCapture:
         self.best_stamp=None
         self.frames=0
         self.error=None
+        self.sealed=False
+        self.input_frames=0
+        self.dropped_frames=0
+        self.processed_frames=0
+        self.processing_ms=0.0
+        self.processing_max_ms=0.0
         import numpy as np
         self.mask=np.zeros(base.shape[:2],dtype=np.uint8)
         for name,box in regions.items():
@@ -47,7 +54,7 @@ class PeakCapture:
     def observe(self, frame, stamp):
         import cv2
         with self.lock:
-            if self.error or self.fall is not None: return
+            if self.sealed or self.error or self.fall is not None: return
             try:
                 if frame.shape!=self.base.shape: raise ValueError('Camera resolution changed.')
                 bright=CameraLab.brightness(frame,self.regions['led'])
@@ -80,14 +87,14 @@ class PeakCapture:
                     self.below=0
                 # One full image difference per decoded frame; use the same
                 # threshold as the original changed-pixel detector.
-                d=cv2.absdiff(self.base,frame).max(axis=2)
+                d=CameraLab.max_diff(self.base,frame)
                 d[self.mask==0]=0
                 self.counts+=(d>=25)
                 scores={}
                 for name,box in self.regions.items():
                     if name=='led': continue
                     roi=CameraLab.crop(d,box)
-                    scores[name]=dict(mean=round(float(roi.mean()),2),changed_pct=round(float((roi>=25).mean()*100),2))
+                    scores[name]=dict(mean=round(cv2.mean(roi)[0],2),changed_pct=round(100*cv2.countNonZero(cv2.compare(roi,25,cv2.CMP_GE))/roi.size,2))
                     previous=self.region_peaks.get(name,0)
                     self.region_peaks[name]=max(previous,scores[name]['changed_pct'])
                 key=(max((v['changed_pct'] for v in scores.values()),default=0),
@@ -97,9 +104,9 @@ class PeakCapture:
                     offset=round((stamp-self.rise)*1000)
                     event_pct=0.0
                     if self.previous_frame is not None:
-                        delta=cv2.absdiff(self.previous_frame,frame).max(axis=2)
+                        delta=CameraLab.max_diff(self.previous_frame,frame)
                         delta[self.mask==0]=0
-                        event_pct=max((round(float((CameraLab.crop(delta,box)>=25).mean()*100),2) for name,box in self.regions.items() if name!='led'),default=0)
+                        event_pct=max((CameraLab.changed_pct(CameraLab.crop(delta,box)) for name,box in self.regions.items() if name!='led'),default=0)
                     self.frame_observations.append(dict(offset_ms=offset,led=self.observed_on,changed_pct=key[0],step_change_pct=event_pct))
                     if self.event_threshold>0 and event_pct>=self.event_threshold:
                         event=dict(offset_ms=offset,change_pct=event_pct)
@@ -115,6 +122,9 @@ class PeakCapture:
                     self.best_stamp=stamp
             except Exception as e:
                 self.error=str(e)
+
+    def seal(self):
+        with self.lock: self.sealed=True
 
     def state(self):
         with self.lock:
@@ -133,12 +143,12 @@ class PeakCapture:
     def diagnostics(self):
         with self.lock:
             vals=dict(led_off=self.low,led_on=self.led_on,led_peak=self.led_peak,led_last=self.led_last,fall_min=self.fall_min,fall_limit=self.fall_limit)
-            return dict(**{k:round(v,1) if v is not None else None for k,v in vals.items()},fall_samples=self.fall_samples,frames_analyzed=self.frames,rise_seen=self.rise is not None,fall_seen=self.fall is not None)
+            return dict(**{k:round(v,1) if v is not None else None for k,v in vals.items()},fall_samples=self.fall_samples,frames_analyzed=self.frames,rise_seen=self.rise is not None,fall_seen=self.fall is not None,input_frames=self.input_frames,dropped_frames=self.dropped_frames,processed_frames=self.processed_frames,analysis_mean_ms=round(self.processing_ms/max(1,self.processed_frames),2),analysis_max_ms=round(self.processing_max_ms,2),analysis_error=self.error)
 
-    def result(self):
+    def result(self, allow_partial=False):
         with self.lock:
-            if self.error: raise ValueError(self.error)
-            if self.best is None or self.rise is None or self.fall is None:
+            if self.error and not allow_partial: raise ValueError(self.error)
+            if self.best is None or self.rise is None or (self.fall is None and not allow_partial):
                 raise ValueError('Incomplete optical capture.')
             import cv2
             import numpy as np
@@ -174,6 +184,69 @@ class CameraLab:
         self.sweep=None
         self.sweep_hits=[]
         self.capture=None
+        self.analysis_queue=deque()
+        self.analysis_queue_limit=8
+        self.decode_times=deque(maxlen=60)
+        self.analysis_times=deque(maxlen=60)
+        self.analysis_dropped=0
+        self.last_read_ms=None
+        self.last_analysis_ms=None
+        self.camera_error=None
+        self.preview_lock=threading.Lock()
+        self.preview_cache=None
+
+    def camera_diagnostics(self):
+        with self.lock:
+            def fps(times):
+                return round((len(times)-1)/(times[-1]-times[0]),2) if len(times)>1 and times[-1]>times[0] else None
+            return dict(camera_state=self.state,decoded_fps=fps(self.decode_times),analysis_fps=fps(self.analysis_times),
+                        frame_age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,
+                        queue_depth=len(self.analysis_queue),queue_limit=self.analysis_queue_limit,
+                        dropped_frames=self.analysis_dropped,last_read_ms=self.last_read_ms,
+                        last_analysis_ms=self.last_analysis_ms,camera_error=self.camera_error)
+
+    def offer_analysis(self, capture, frame, stamp):
+        # Caller holds condition lock. Never block RTSP read on capture.lock.
+        capture.input_frames+=1
+        if len(self.analysis_queue)>=self.analysis_queue_limit:
+            old,_,_=self.analysis_queue.popleft()
+            old.dropped_frames+=1
+            self.analysis_dropped+=1
+        self.analysis_queue.append((capture,frame,stamp))
+
+    def analyzer(self, g):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: g!=self.generation or self.analysis_queue)
+                if g!=self.generation: return
+                capture,frame,stamp=self.analysis_queue.popleft()
+                if capture is not self.capture: continue
+            start=time.monotonic()
+            capture.observe(frame,stamp)
+            elapsed=(time.monotonic()-start)*1000
+            with self.condition:
+                if g!=self.generation: return
+                capture.processed_frames+=1
+                capture.processing_ms+=elapsed
+                capture.processing_max_ms=max(capture.processing_max_ms,elapsed)
+                self.last_analysis_ms=round(elapsed,2)
+                self.analysis_times.append(time.monotonic())
+                self.condition.notify_all()
+
+    def attach_capture(self,capture):
+        with self.condition:
+            self.analysis_queue.clear()
+            self.analysis_times.clear()
+            self.last_analysis_ms=None
+            self.capture=capture
+
+    def detach_capture(self,capture):
+        with self.condition:
+            if self.capture is capture:
+                self.capture=None
+                # Queued frames no longer belong to a live observation.
+                self.analysis_queue.clear()
+        if capture is not None: capture.seal()
 
     def ensure_storage(self):
         if self.require_existing:
@@ -219,7 +292,15 @@ class CameraLab:
             self.generation+=1
             g=self.generation
             self.frame=None
+            self.analysis_queue.clear()
+            self.decode_times.clear()
+            self.analysis_times.clear()
+            self.analysis_dropped=0
+            self.last_read_ms=None
+            self.last_analysis_ms=None
+            self.camera_error=None
             self.state='Connecting'
+            threading.Thread(target=self.analyzer,args=(g,),daemon=True).start()
             self.thread=threading.Thread(target=self.reader,args=(cv2,url,g),daemon=True)
             self.thread.start()
 
@@ -233,23 +314,27 @@ class CameraLab:
             while True:
                 with self.lock:
                     if g!=self.generation: return
+                read_start=time.monotonic()
                 ok,frame=cap.read()
-                if not ok or frame is None: raise RuntimeError()
+                read_end=time.monotonic()
+                if not ok or frame is None: raise RuntimeError('RTSP read returned no frame')
                 with self.condition:
                     if g!=self.generation: return
                     self.seq+=1
                     self.frame=frame
-                    self.when=time.monotonic()
-                    stamp=self.when
+                    self.when=read_end
+                    self.last_read_ms=round((read_end-read_start)*1000,2)
+                    self.decode_times.append(read_end)
                     capture=self.capture
                     self.state='Live'
+                    if capture is not None: self.offer_analysis(capture,frame,read_end)
                     self.condition.notify_all()
-                if capture is not None: capture.observe(frame,stamp)
-        except Exception:
+        except Exception as e:
             with self.condition:
                 if g==self.generation:
                     self.state=failure
-                    self.frame=None
+                    # Avoid persisting RTSP URLs or credentials from backend exceptions.
+                    self.camera_error=dict(kind=type(e).__name__,reason=failure,last_read_ms=self.last_read_ms)
                     self.condition.notify_all()
         finally:
             if cap is not None: cap.release()
@@ -259,25 +344,33 @@ class CameraLab:
             if self.busy: raise ValueError('Cancel test first.')
             self.generation+=1
             self.frame=None
+            self.analysis_queue.clear()
+            self.camera_error=None
             self.state='Disconnected'
             self.condition.notify_all()
 
     def snapshot(self):
         with self.lock:
-            return dict(camera=self.state,seq=self.seq,age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,busy=self.busy,result=self.result,sweep=dict(self.sweep) if self.sweep else None)
+            return dict(camera=self.state,seq=self.seq,age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,busy=self.busy,result=self.result,sweep=dict(self.sweep) if self.sweep else None,camera_diagnostics=self.camera_diagnostics())
 
     def latest(self):
         with self.lock:
-            if self.frame is None or time.monotonic()-self.when>3:
+            if self.state!='Live' or self.frame is None or time.monotonic()-self.when>3:
                 raise ValueError('No fresh camera frame.')
             return self.seq,self.when,self.frame.copy()
 
     def jpeg(self):
         import cv2
-        _,_,frame=self.latest()
-        ok,data=cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,85])
-        if not ok: raise ValueError('JPEG encoding failed.')
-        return data.tobytes()
+        with self.preview_lock:
+            seq,_,frame=self.latest()
+            if self.preview_cache is not None and self.preview_cache[0]==seq:
+                return self.preview_cache[1]
+            h,w=frame.shape[:2]
+            if w>960: frame=cv2.resize(frame,(960,max(1,round(h*960/w))),interpolation=cv2.INTER_AREA)
+            ok,data=cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,80])
+            if not ok: raise ValueError('JPEG encoding failed.')
+            self.preview_cache=(seq,data.tobytes())
+            return self.preview_cache[1]
 
     def next_frame(self, seq, deadline, g):
         with self.condition:
@@ -305,6 +398,17 @@ class CameraLab:
                 raise ValueError('ROI too small or outside image.')
             result[name]=box
         return result
+
+    @staticmethod
+    def max_diff(a,b):
+        import cv2
+        x,y,z=cv2.split(cv2.absdiff(a,b))
+        return cv2.max(cv2.max(x,y),z)
+
+    @staticmethod
+    def changed_pct(roi):
+        import cv2
+        return round(100*cv2.countNonZero(cv2.compare(roi,25,cv2.CMP_GE))/roi.size,2)
 
     @staticmethod
     def crop(frame, box):
@@ -619,6 +723,7 @@ class CameraLab:
                     self.sweep['state']=final
                     self.sweep['current']=''
                     self.sweep['elapsed_s']=round(time.monotonic()-started,1)
+                    self.sweep['camera_diagnostics']=self.camera_diagnostics()
                     self.busy=False
                     self.result={'state':'Sweep finished','stage':final}
                     try:
@@ -678,8 +783,8 @@ class CameraLab:
             start=time.monotonic()
             capture=PeakCapture(base,regions,low,threshold,start,pulse_mode)
             capture.event_threshold=minimum if pulse_mode else 0
-            with self.lock: self.capture=capture
-            # The physical LED starts before the first TX. The reader scores
+            self.attach_capture(capture)
+            # The physical LED starts before the first TX. The analyzer scores
             # each frame continuously, even while the serial thread waits.
             bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
             # Optical lead: allow the camera at least a frame to see the LED
@@ -771,10 +876,10 @@ class CameraLab:
                     if g!=self.generation or self.state!='Live' or time.monotonic()-self.when>3:
                         raise ValueError('Camera disconnected or stalled.')
                 self.cancel.wait(.01)
+            self.detach_capture(capture)
             after,scores,region_peaks,frames,lag,bright,peak_offset,exposure,heat=capture.result()
-            with self.lock: self.capture=None
             self.stage('Saving peak reaction')
-            diff=cv2.absdiff(base,after).max(axis=2)
+            diff=self.max_diff(base,after)
             h,w=diff.shape
             x,y,a,b=regions['led']
             diff[int(y*h):min(h,round((y+b)*h)),int(x*w):min(w,round((x+a)*w))]=0
@@ -800,7 +905,7 @@ class CameraLab:
         except Exception as e:
             result=dict(state='Error',id=key,error=str(e),command=cmd,session=session,reply=reply,sent=sent,images_saved=False,repeat_ms=repeat,settle_ms=settle,baseline_ms=baseline,threshold=threshold)
         finally:
-            with self.lock: self.capture=None
+            self.detach_capture(capture)
             cleanup=[]
             # STATUS is a serial ordering barrier after an interrupted command.
             try: result['can_after_test']=dict(re.findall(r'(\w+)=([^ ]+)',bridge.lab_exchange('STATUS',threading.Event())))
@@ -826,7 +931,10 @@ class CameraLab:
                 result['attempted_range']=[tx_timeline[0]['command'].split()[1],tx_timeline[-1]['command'].split()[1]] if tx_timeline else []
             if session is not None: result['background']=self.sweep.get('background')
             if off_status is not None: result['can_at_led_off']=off_status
-            if capture is not None: result['marker']=capture.diagnostics()
+            if capture is not None:
+                result['marker']=capture.diagnostics()
+                if capture.dropped_frames: result['optical_warning']='Analysis queue overflow: '+str(capture.dropped_frames)+' decoded frames skipped; brief reactions may be missing.'
+            result['camera_diagnostics']=self.camera_diagnostics()
             result['rx_overflow_seen']=any(self.rx_overflow(result.get(k,{}) or {}) for k in ('can_before','can_after_test','can_at_led_off','can_after_cleanup'))
             if session is not None:
                 warning=self.can_trial_warning(fields,result.get('can_after_cleanup',{}),tx_failures if tolerant else 0,tolerant)
