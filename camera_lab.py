@@ -231,6 +231,13 @@ class CameraLab:
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
 
+    @staticmethod
+    def quiet_verified(before, after):
+        a=dict(re.findall(r'(\w+)=([^ ]+)',before))
+        z=dict(re.findall(r'(\w+)=([^ ]+)',after))
+        return (a.get('BASE_TX')=='0' and z.get('BASE_TX')=='0'
+                and all(k in a and k in z and a[k]==z[k] for k in ('TX_OK','TX_FAIL')))
+
     def run_sweep(self, bridge, commands, regions, settle, threshold, g, minimum, hours, repeat, baseline, quiet):
         started=time.monotonic()
         session=self.sweep['id']
@@ -242,8 +249,7 @@ class CameraLab:
             self.stage('Waiting for cluster to settle in quiet mode')
             if self.cancel.wait(max(.5,quiet)): raise ValueError('Cancelled.')
             check=bridge.lab_exchange('STATUS',self.cancel)
-            a=dict(re.findall(r'(\w+)=([^ ]+)',status)); z=dict(re.findall(r'(\w+)=([^ ]+)',check))
-            if a.get('BASE_TX')!='0' or z.get('BASE_TX')!='0' or not all(k in a and k in z for k in ('TX_OK','TX_FAIL')) or a['TX_OK']!=z['TX_OK'] or a['TX_FAIL']!=z['TX_FAIL']:
+            if not self.quiet_verified(status,check):
                 raise ValueError('Background CAN not quiet; check firmware and power.')
             with self.lock: self.sweep['quiet_verified']=True
             for cmd in commands:
@@ -283,6 +289,11 @@ class CameraLab:
                     self.sweep['elapsed_s']=round(time.monotonic()-started,1)
                     self.busy=False
                     self.result={'state':'Sweep finished','stage':final}
+                    try:
+                        self.root.mkdir(parents=True,exist_ok=True)
+                        (self.root/('sweep-'+session+'.json')).write_text(json.dumps(self.sweep,indent=2),encoding='utf-8')
+                    except OSError:
+                        self.sweep['assessment']+=' Could not save session summary.'
 
     def sweep_feed(self, offset):
         with self.lock:
