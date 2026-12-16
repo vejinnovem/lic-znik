@@ -355,6 +355,8 @@ class CameraLab:
         commands=self.sweep_plan(data)
         mode=data.get('mode','profile')
         controls=data.get('controls',3)
+        strict_controls=data.get('strict_controls',False)
+        if type(strict_controls) is not bool: raise ValueError('Invalid strict control setting.')
         if not mode.startswith('control-'): commands=['CALIBRATE']*controls+commands
         profile=mode in ('profile','control-profile')
         settle=data.get('settle_ms',1000)
@@ -381,7 +383,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={})
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -423,6 +425,13 @@ class CameraLab:
             if int(after['TX_FAIL'])!=int(before['TX_FAIL']): return 'TX_FAIL changed during observation'
         except (KeyError,ValueError): return 'Missing CAN transmission counters'
         return ''
+
+    @staticmethod
+    def control_assessment(sweep):
+        if not sweep.get('control_hits'): return '', False
+        changed=[f'{name} {value:.2f}%' for name,value in sorted(sweep.get('control_region_max',{}).items(),key=lambda x:-x[1]) if value>=sweep['minimum_pct']]
+        warning='Control changes without test frames: '+(', '.join(changed) or str(sweep['control_max_pct'])+'%')+'. Raw candidates may include background changes.'
+        return warning, bool(sweep.get('strict_controls')) and not sweep['mode'].startswith('control-')
 
     def run_sweep(self, bridge, commands, regions, settle, threshold, g, minimum, hours, repeat, baseline, quiet):
         started=time.monotonic()
@@ -485,7 +494,13 @@ class CameraLab:
                         self.sweep['control_completed']+=1
                         self.sweep['control_hits']+=int(bool(result.get('images_saved')))
                         self.sweep['control_max_pct']=max(self.sweep['control_max_pct'],result.get('peak_changed_pct',0),result.get('exposure_changed_pct',0))
-                    else: self.sweep['raw_completed']+=1
+                        for group in ('region_peaks_pct','region_exposure_pct'):
+                            for name,value in result.get(group,{}).items():
+                                peaks=self.sweep['control_region_max']
+                                peaks[name]=max(peaks.get(name,0),value)
+                    else:
+                        self.sweep['raw_completed']+=1
+                        self.sweep['raw_hits']+=int(bool(result.get('images_saved')))
                     if result.get('images_saved'):
                         self.sweep_hits.append(result)
                         self.sweep['hits']=len(self.sweep_hits)
@@ -494,11 +509,16 @@ class CameraLab:
                     self.sweep['latency_ms']=result.get('latency_ms')
                     self.sweep['hit_pct']=round(100*hits/n,2)
                     self.sweep['seconds_per_test']=round(self.sweep['elapsed_s']/n,2)
-                    self.sweep['assessment']=('Very few visual responses: possible missing wake/keepalive, wrong payload/DLC, or threshold; not proof of sleep.' if n>=100 and hits/n<=.01 else 'Visual candidates only; no proof of accepted signals.')
+                    raw=self.sweep['raw_completed']; raw_hits=self.sweep['raw_hits']
+                    self.sweep['assessment']=('Very few visual responses: possible missing wake/keepalive, wrong payload/DLC, or threshold; not proof of sleep.' if raw>=100 and raw_hits/raw<=.01 else 'Visual candidates only; no proof of accepted signals.')
                 if health_failed:
                     final='Stopped: '+warning;break
-                if cmd=='CALIBRATE' and not controls_only and self.sweep['control_completed']==self.sweep['control_total'] and self.sweep['control_hits']:
-                    final='Stopped: control trials exceeded visual threshold; investigate background/LED before raw sweep';break
+                if cmd=='CALIBRATE' and self.sweep['control_completed']==self.sweep['control_total']:
+                    with self.lock:
+                        control_warning,strict_stop=self.control_assessment(self.sweep)
+                        self.sweep['control_warning']=control_warning
+                    if strict_stop:
+                        final='Stopped: strict control trials exceeded visual threshold';break
                 if result.get('cleanup_warning') or result.get('save_warning'):
                     final='Stopped: '+(result.get('cleanup_warning') or result.get('save_warning'));break
             else:
