@@ -20,6 +20,12 @@ class CameraLabTests(unittest.TestCase):
             self.assertEqual(len(lab.history()),2)
             self.assertEqual(lab.history(1)[0]['id'],'20261216-110500-12345678')
 
+    def test_quiet_verification(self):
+        a='READY=1 BASE_TX=0 TX_OK=10 TX_FAIL=2'
+        self.assertTrue(CameraLab.quiet_verified(a,a))
+        for z in ('BASE_TX=1 TX_OK=10 TX_FAIL=2','BASE_TX=0 TX_OK=11 TX_FAIL=2','BASE_TX=0 TX_OK=10 TX_FAIL=3','BASE_TX=0'):
+            self.assertFalse(CameraLab.quiet_verified(a,z))
+
     def test_sweep_plan(self):
         plan=CameraLab.sweep_plan({'first':'0A9','last':'0AB','patterns':['00','FF','00']})
         self.assertEqual(plan,['TX 0A9 00','TX 0A9 FF','TX 0AB 00','TX 0AB FF'])
