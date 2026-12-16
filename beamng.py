@@ -46,44 +46,44 @@ def decode_extra(raw):
 class FuelEconomy:
     """Rolling measured tank loss / odometer delta; no throttle/boost estimate."""
     def __init__(self):
-        self.samples=deque(); self.key=None; self.value=None; self.reason='brak danych'; self.last_at=None
-    def reset(self,reason='oczekiwanie na pomiar'):
+        self.samples=deque(); self.key=None; self.value=None; self.reason='no data'; self.last_at=None
+    def reset(self,reason='waiting for measurement'):
         self.samples.clear(); self.key=None; self.value=None; self.reason=reason; self.last_at=None
     def update(self,now,e):
         f=e.get('fuel_10ul',-1); o=e.get('odo_cm',-1)
         if f<0 or o<0:
-            self.reset('brak danych o litrach lub dystansie'); return
+            self.reset('no fuel volume or distance data'); return
         key=(e.get('vehicle_id',-1),e.get('reset_seq',-1))
         if self.samples:
             t,pf,po=self.samples[-1]; dt=now-t
             # Reset/refuel, vehicle switch, discontinuity, or odometer wrap.
             if key!=self.key or dt>1.0 or o<po or f>pf+10 or pf-f>100000 or o-po>max(1000,dt*15000):
-                self.reset('nowy pomiar po zmianie stanu')
+                self.reset('new measurement after state change')
         self.key=key; self.last_at=now
         if self.samples and now==self.samples[-1][0]: self.samples[-1]=(now,f,o)
         else: self.samples.append((now,f,o))
         while len(self.samples)>1 and self.samples[1][0]<=now-0.8: self.samples.popleft()
         t0,f0,o0=self.samples[0]; distance=o-o0
         if now-t0<0.4 or distance<300:
-            self.value=None; self.reason='za krótki odcinek / postój'; return
+            self.value=None; self.reason='distance too short / stationary'; return
         # 10 µL per fuel tick and cm per distance tick => 100 L/100 km per tick ratio.
-        self.value=max(0.,100.*(f0-f)/distance); self.reason='pomiar paliwa i dystansu'
+        self.value=max(0.,100.*(f0-f)/distance); self.reason='fuel and distance measurement'
 
 class OutGauge:
     def __init__(self):
         self.rpm_mode='direct'; self.source_rpm_max=8000; self.rpm_sent=0
         self.sock=None; self.port=4444; self.rpm_max=4000; self.last=None; self.received=0; self.latest=None
         self.last_sent={}; self.left=self.right=-100.; self.next_update=0; self.timedout=False; self.started=0
-        self.extra=None; self.extra_at=-100.; self.extra_count=0; self.hot=False; self.warning_ids=set(); self.warnings=False; self.consumption_gauge=True; self.abs_lamp=True; self.abs_active=False; self.abs_event=0; self.last_abs_event=-100.; self.target_mpg=None; self.boost_source=None; self.boost_bar=None; self.next_mil_refresh=0; self.economy=FuelEconomy(); self.consumption_actual=None; self.consumption_sent=None; self.consumption_reason='brak danych'
+        self.extra=None; self.extra_at=-100.; self.extra_count=0; self.hot=False; self.warning_ids=set(); self.warnings=False; self.consumption_gauge=True; self.abs_lamp=True; self.abs_active=False; self.abs_event=0; self.last_abs_event=-100.; self.target_mpg=None; self.boost_source=None; self.boost_bar=None; self.next_mil_refresh=0; self.economy=FuelEconomy(); self.consumption_actual=None; self.consumption_sent=None; self.consumption_reason='no data'
     def start(self,port,rpm_max,warnings=False,consumption_gauge=True,abs_lamp=True):
-        if self.sock: raise ValueError('BeamNG już aktywne.')
-        if not 1024<=port<=65535 or rpm_max not in (4000,6000): raise ValueError('Nieprawidłowy port lub zakres RPM.')
+        if self.sock: raise ValueError('BeamNG is already active.')
+        if not 1024<=port<=65535 or rpm_max not in (4000,6000): raise ValueError('Invalid port or RPM range.')
         s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         try: s.bind(('127.0.0.1',port)); s.setblocking(False)
-        except OSError: s.close(); raise ValueError(f'Nie można otworzyć UDP {port}. Sprawdź czy SimHub lub inny program nie używa portu.')
+        except OSError: s.close(); raise ValueError(f'Cannot open UDP {port}. Check whether SimHub or another program is using the port.')
         self.rpm_sent=0
         self.sock=s; self.port=port; self.rpm_max=rpm_max; self.last=None; self.received=0; self.latest=None; self.last_sent={}; self.left=self.right=-100.; self.next_update=0; self.timedout=False; self.started=time.monotonic()
-        self.extra=None; self.extra_at=-100.; self.extra_count=0; self.hot=False; self.warning_ids=set(); self.warnings=warnings; self.consumption_gauge=consumption_gauge; self.abs_lamp=abs_lamp; self.abs_active=False; self.abs_event=0; self.last_abs_event=-100.; self.target_mpg=None; self.boost_source=None; self.boost_bar=None; self.next_mil_refresh=0; self.economy=FuelEconomy(); self.consumption_actual=None; self.consumption_sent=None; self.consumption_reason='brak danych'
+        self.extra=None; self.extra_at=-100.; self.extra_count=0; self.hot=False; self.warning_ids=set(); self.warnings=warnings; self.consumption_gauge=consumption_gauge; self.abs_lamp=abs_lamp; self.abs_active=False; self.abs_event=0; self.last_abs_event=-100.; self.target_mpg=None; self.boost_source=None; self.boost_bar=None; self.next_mil_refresh=0; self.economy=FuelEconomy(); self.consumption_actual=None; self.consumption_sent=None; self.consumption_reason='no data'
     def stop(self):
         if self.sock: self.sock.close()
         self.sock=None
@@ -109,7 +109,7 @@ class OutGauge:
             if d['lights'] & 64: self.right=now
     def reset_commands(self):
         cmds=['SPEED 0','RPM 0','ENGINE 0','IND OFF','LIGHTS 00','HANDBRAKE 0','CONSUMPTION 0']
-        cmds.extend(f'CC {i} 0' for i in sorted(self.warning_ids)); self.warning_ids.clear(); self.hot=False; self.abs_active=False; self.target_mpg=None; self.boost_source=None; self.boost_bar=None; self.next_mil_refresh=0; self.economy=FuelEconomy(); self.consumption_actual=None; self.consumption_sent=None; self.consumption_reason='brak danych'
+        cmds.extend(f'CC {i} 0' for i in sorted(self.warning_ids)); self.warning_ids.clear(); self.hot=False; self.abs_active=False; self.target_mpg=None; self.boost_source=None; self.boost_bar=None; self.next_mil_refresh=0; self.economy=FuelEconomy(); self.consumption_actual=None; self.consumption_sent=None; self.consumption_reason='no data'
         return cmds
     def commands(self,now):
         if not self.sock: return []
@@ -135,16 +135,16 @@ class OutGauge:
         if d['available']&(32|64) or e.get('left',-1)>=0 or e.get('right',-1)>=0: desired['IND']='HAZARD' if l and r else 'LEFT' if l else 'RIGHT' if r else 'OFF'
         # Direct Lua boost (documented PSI converted in Lua), otherwise standard OutGauge BAR.
         boost=e.get('boost_mbar',-1)
-        self.boost_source='Lua' if boost>=0 else 'OutGauge' if d['turbo'] else 'brak danych'
+        self.boost_source='Lua' if boost>=0 else 'OutGauge' if d['turbo'] else 'no data'
         self.boost_bar=boost/1000 if boost>=0 else d['boost'] if d['turbo'] else None
         # Normal BMW consumption gauge, driven only by measured tank loss and distance.
         # Turbo is retained in diagnostics but never drives 1D0.
         self.target_mpg=None; self.consumption_actual=None; self.consumption_sent=None
-        self.consumption_reason=self.economy.reason if e else 'brak aktualnych danych Lua'
+        self.consumption_reason=self.economy.reason if e else 'no recent Lua data'
         if not self.consumption_gauge:
-            self.consumption_reason='wyłączone'
+            self.consumption_reason='disabled'
         elif not running or d['speed']<3:
-            self.consumption_reason='postój / silnik wyłączony'
+            self.consumption_reason='stationary / engine off'
             self.economy.reset(self.consumption_reason)
         elif e and self.economy.value is not None:
             self.consumption_actual=self.economy.value

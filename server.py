@@ -58,14 +58,14 @@ class Bridge:
             tmp.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding='utf-8')
             tmp.replace(CONFIG)
         except OSError as e:
-            self.log('ERR', 'Nie zapisano ustawień: ' + str(e))
+            self.log('ERR', 'Could not save settings: ' + str(e))
 
     def connect_and_start(self, name, udp_port=None, rpm_max=None):
         with self.lock:
             udp_port = self.settings['udp_port'] if udp_port is None else int(udp_port)
             rpm_max = self.settings['rpm_max'] if rpm_max is None else int(rpm_max)
             if not 1024 <= udp_port <= 65535 or rpm_max not in (4000, 6000):
-                raise ValueError('Nieprawidłowy port UDP lub limit RPM.')
+                raise ValueError('Invalid UDP port or RPM limit.')
             self.connect(name)
             if not self.mock:
                 self.settings['com'] = name
@@ -73,12 +73,12 @@ class Bridge:
             try:
                 self.start_beam(udp_port, rpm_max)
             except Exception as e:
-                self.error = 'COM połączony, integracja nie wystartowała: ' + str(e)
+                self.error = 'COM connected, but integration failed to start: ' + str(e)
                 self.log('ERR', self.error)
 
     def set_rpm_mode(self, mode, source_max):
         if mode not in ('direct','scaled') or type(source_max) is not int or not 1000 <= source_max <= 20000:
-            raise ValueError('Nieprawidłowy tryb lub zakres RPM (1000–20000).')
+            raise ValueError('Invalid RPM mode or range (1000–20000).')
         with self.lock:
             self.settings.update(rpm_mode=mode, source_rpm_max=source_max)
             self.beam.rpm_mode=mode; self.beam.source_rpm_max=source_max
@@ -91,7 +91,7 @@ class Bridge:
             try:
                 self.connect_and_start(self.settings['com'])
             except Exception as e:
-                self.error = 'Autopołączenie ' + self.settings['com'] + ': ' + str(e)
+                self.error = 'Auto-connect ' + self.settings['com'] + ': ' + str(e)
                 self.log('ERR', self.error)
 
     def log(self, kind, message):
@@ -115,11 +115,11 @@ class Bridge:
                 except Exception: pass
             self.port = None; self.mock = False; self.name = ''
             self.status.clear(); self.frames.clear(); self.buf.clear(); self.last_rx = 0
-            self.log('SYS', 'Rozłączono. Arduino może nadal nadawać ostatni stan.')
+            self.log('SYS', 'Disconnected. Arduino may continue transmitting the last state.')
 
     def connect(self, name, normal=True, sync=True):
         with self.lock:
-            if self.connected(): raise ValueError('Najpierw rozłącz obecny port.')
+            if self.connected(): raise ValueError('Disconnect the current port first.')
             self.error = ''; self.status.clear(); self.frames.clear(); self.buf.clear()
             self.last_rx = 0
             self.mock_frames = {}
@@ -127,13 +127,13 @@ class Bridge:
                 self.mock = True
                 self.status = dict(READY='1', IGN='1', BASE_TX='1', RPM='0', SPEED='0', FUEL='50.0', CONS='0.0', LIGHTS='00', TEC='0', REC='0')
             else:
-                if serial is None: raise ValueError('Brak pyserial. Uruchom START.bat.')
-                if name not in {p.device for p in list_ports.comports()}: raise ValueError('Port nie jest dostępny. Odśwież listę.')
+                if serial is None: raise ValueError('pyserial is missing. Run START.bat.')
+                if name not in {p.device for p in list_ports.comports()}: raise ValueError('Port is unavailable. Refresh the list.')
                 self.port = serial.Serial(name, 115200, timeout=0, write_timeout=0.5)
             self.name = name
             self.next_send = time.monotonic() + (0.05 if self.mock else 2.4)
             self.next_poll = self.next_send + 1
-            self.log('SYS', 'Połączono: ' + name + ' (115200, 8N1)')
+            self.log('SYS', 'Connected: ' + name + ' (115200, 8N1)')
             cmds = ['NORMAL'] if normal else []
             if sync: cmds += self.clock_commands()
             self.enqueue(cmds + ['STATUS', 'LIST'], cancel=False)
@@ -145,11 +145,11 @@ class Bridge:
 
     def enqueue(self, cmds, cancel=True):
         with self.lock:
-            if not self.connected(): raise ValueError('Brak połączenia z Arduino.')
-            if not isinstance(cmds, list) or not 1 <= len(cmds) <= 64: raise ValueError('Podaj 1–64 polecenia.')
+            if not self.connected(): raise ValueError('Arduino is not connected.')
+            if not isinstance(cmds, list) or not 1 <= len(cmds) <= 64: raise ValueError('Enter 1–64 commands.')
             cleaned = []
             for cmd in cmds:
-                if not isinstance(cmd, str) or not re.fullmatch(r'[ -~]{1,95}', cmd.strip()): raise ValueError('Nieprawidłowe polecenie (ASCII, maks. 95 znaków).')
+                if not isinstance(cmd, str) or not re.fullmatch(r'[ -~]{1,95}', cmd.strip()): raise ValueError('Invalid command (ASCII, max. 95 characters).')
                 cleaned.append(cmd.strip().upper())
             if cancel and self.beam.sock:
                 self.stop_beam()
@@ -158,12 +158,12 @@ class Bridge:
                 self.queue.clear()
             elif cancel and self.demo:
                 self.cancel_demo()
-            if len(self.queue) + len(cleaned) > 160: raise ValueError('Kolejka pełna.')
+            if len(self.queue) + len(cleaned) > 160: raise ValueError('Queue is full.')
             self.queue.extend(cleaned)
 
     def start_beam(self, port=4444, rpm_max=6000):
         with self.lock:
-            if not self.connected(): raise ValueError('Najpierw połącz Arduino.')
+            if not self.connected(): raise ValueError('Connect Arduino first.')
             self.beam.start(port,rpm_max,True,True,True)
             self.error = ''
             if not self.mock:
@@ -171,30 +171,30 @@ class Bridge:
                 self.save_settings()
             self.demo=None; self.queue.clear()
             self.queue.extend(['NORMAL','RPM 0','ENGINE 0','SPEED 0']+self.clock_commands()+['LIST'])
-            self.log('SYS',f'BeamNG: oczekiwanie na UDP 127.0.0.1:{port}; RPM max {rpm_max}')
+            self.log('SYS',f'BeamNG: waiting for UDP 127.0.0.1:{port}; RPM max {rpm_max}')
     def stop_beam(self):
         with self.lock:
             if self.beam.sock:
                 cmds=self.beam.reset_commands(); self.beam.stop(); self.queue.clear()
                 if self.connected(): self.queue.extend(cmds+['LIST'])
-                self.log('SYS','BeamNG zatrzymane; tryb ręczny.')
+                self.log('SYS','BeamNG stopped; manual mode.')
 
     def cancel_demo(self):
         if self.demo:
             self.demo = None
             self.queue.clear()
             self.queue.extend(['SPEED 0','RPM 800','CONSUMPTION 0','IND OFF','LIGHTS 00','HANDBRAKE 0','FUEL 50'])
-            self.log('SYS', 'DEMO zatrzymane; powrót do postoju.')
+            self.log('SYS', 'DEMO stopped; returning to stationary state.')
 
     def start_demo(self):
         with self.lock:
-            if not self.connected(): raise ValueError('Brak połączenia.')
-            if self.demo: raise ValueError('DEMO już trwa.')
-            if self.beam.sock: raise ValueError('Najpierw zatrzymaj BeamNG.')
+            if not self.connected(): raise ValueError('Not connected.')
+            if self.demo: raise ValueError('DEMO is already running.')
+            if self.beam.sock: raise ValueError('Stop BeamNG integration first.')
             self.queue.clear()
             stages = [(0,['NORMAL','FUEL 50']), (2,['BACKLIGHT 1','IND LEFT','RPM 1500','SPEED 30','CONSUMPTION 8']), (6,['IND RIGHT','RPM 2300','SPEED 80','CONSUMPTION 12','HIGHBEAM 1']), (10,['IND OFF','RPM 3200','SPEED 120','CONSUMPTION 18','FOGFRONT 1']), (14,['RPM 1800','SPEED 60','CONSUMPTION 5','HIGHBEAM 0','FOGFRONT 0','IND HAZARD']), (18,['SPEED 0','RPM 800','CONSUMPTION 0','IND OFF','HANDBRAKE 1']), (22,['HANDBRAKE 0','LIGHTS 00','STATUS','LIST'])]
             self.demo = dict(start=time.monotonic(), stages=collections.deque(stages))
-            self.log('SYS','DEMO: 22 sekundy; przebieg fizycznego licznika wzrośnie.')
+            self.log('SYS','DEMO: 22 seconds; the odometer of the physical cluster will increase.')
 
     def incoming(self, line):
         if not line: return
@@ -265,7 +265,7 @@ class Bridge:
                         if self.demo:
                             stages=self.demo['stages']
                             if stages and now-self.demo['start']>=stages[0][0]: self.queue.extend(stages.popleft()[1]+['LIST'])
-                            if not stages and not self.queue: self.demo=None; self.log('SYS','DEMO zakończone.')
+                            if not stages and not self.queue: self.demo=None; self.log('SYS','DEMO finished.')
                         if self.beam.sock:
                             self.beam.drain(now)
                         if now>=self.next_poll and not self.queue:
@@ -324,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({'error':'Local only'},403)
         try:
             n=int(self.headers.get('Content-Length','0'))
-            if not 0<n<=16000 or not self.headers.get('Content-Type','').startswith('application/json'): raise ValueError('Wymagany JSON.')
+            if not 0<n<=16000 or not self.headers.get('Content-Type','').startswith('application/json'): raise ValueError('JSON required.')
             j=json.loads(self.rfile.read(n)); path=self.path
             if path=='/api/connect': B.connect_and_start(j['port'],j.get('udp_port'),j.get('rpm_max'))
             elif path=='/api/disconnect': B.disconnect()
