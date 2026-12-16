@@ -454,6 +454,7 @@ class CameraLab:
         key=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
         fields={}
         reply=None
+        off_status=None
         try:
             status=bridge.lab_exchange('STATUS',self.cancel)
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
@@ -510,6 +511,8 @@ class CameraLab:
             self.stage('Waiting for optical falling edge / scoring remaining frames')
             capture.mark_off()
             bridge.lab_exchange('CAMLED 0',self.cancel)
+            off_status=dict(re.findall(r'(\w+)=([^ ]+)',bridge.lab_exchange('STATUS',self.cancel)))
+            if off_status.get('CAMLED')!='0': raise ValueError('Firmware did not confirm LED off.')
             deadline=time.monotonic()+10
             while True:
                 rise,fall=capture.state()
@@ -556,6 +559,7 @@ class CameraLab:
             except Exception: cleanup.append('LED off verification')
             if cleanup: result['cleanup_warning']='Could not confirm: '+', '.join(cleanup)+'. Check Arduino manually.'
             result['can_before']=fields
+            if off_status is not None: result['can_at_led_off']=off_status
             if capture is not None: result['marker']=capture.diagnostics()
             try: self.append_result(result)
             except OSError as e: result['save_warning']='Could not save result metadata: '+str(e)
