@@ -2,6 +2,13 @@ import tempfile, unittest, time
 from camera_lab import CameraLab
 
 class CameraLabTests(unittest.TestCase):
+    def test_rtsp_url(self):
+        path='://camera:554/user=test&password=&channel=1&stream=0.sdp?real_stream'
+        self.assertEqual(CameraLab.normalize_url('rtspt'+path),'rtsp'+path)
+        self.assertEqual(CameraLab.normalize_url('rtsp'+path),'rtsp'+path)
+        self.assertEqual(CameraLab.normalize_url('rtsps'+path),'rtsps'+path)
+        with self.assertRaises(ValueError): CameraLab.normalize_url('http'+path)
+
     def test_command_validation(self):
         for cmd in ('CALIBRATE','RPM 2000','HIGHBEAM 1','TX 335 00 48 58'):
             self.assertEqual(CameraLab.command(cmd.lower()),cmd)
