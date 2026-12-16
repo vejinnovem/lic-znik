@@ -96,8 +96,9 @@ class PeakCapture:
                     round((self.best_stamp-self.rise)*1000), exposure,heat)
 
 class CameraLab:
-    def __init__(self, root):
+    def __init__(self, root, require_existing=False):
         self.root=pathlib.Path(root)
+        self.require_existing=require_existing
         self.lock=threading.RLock()
         self.condition=threading.Condition(self.lock)
         self.generation=0
@@ -112,6 +113,12 @@ class CameraLab:
         self.sweep=None
         self.sweep_hits=[]
         self.capture=None
+
+    def ensure_storage(self):
+        if self.require_existing:
+            if not self.root.is_dir(): raise OSError('Discovery storage unavailable: '+str(self.root))
+        else:
+            self.root.mkdir(parents=True,exist_ok=True)
 
     @staticmethod
     def normalize_url(url):
@@ -264,6 +271,7 @@ class CameraLab:
                 if self.busy: raise ValueError('Test already running.')
                 if not bridge.port or bridge.mock or bridge.beam.sock or bridge.demo or bridge.queue or bridge.maintenance:
                     raise ValueError('Connect physical Arduino, stop telemetry/demo, and wait for queue to empty.')
+                self.ensure_storage()
                 self.latest()
                 bridge.lab_active=True
                 self.busy=True
@@ -317,6 +325,7 @@ class CameraLab:
             with self.lock:
                 if self.busy or not bridge.port or bridge.mock or bridge.maintenance or bridge.lab_active:
                     raise ValueError('Connect physical Arduino and stop any active test.')
+                self.ensure_storage()
                 self.latest()
                 bridge.enter_discovery(queue_stop=False)
                 bridge.lab_active=True
@@ -352,7 +361,7 @@ class CameraLab:
             for cmd in commands:
                 if self.cancel.is_set(): final='Cancelled';break
                 if time.monotonic()-started>=hours*3600: final='Time limit reached';break
-                self.root.mkdir(parents=True,exist_ok=True)
+                self.ensure_storage()
                 if shutil.disk_usage(self.root).free<512*1024*1024:
                     final='Stopped: less than 512 MiB free disk space';break
                 with self.lock: self.sweep['current']=cmd
@@ -387,7 +396,7 @@ class CameraLab:
                     self.busy=False
                     self.result={'state':'Sweep finished','stage':final}
                     try:
-                        self.root.mkdir(parents=True,exist_ok=True)
+                        self.ensure_storage()
                         (self.root/('sweep-'+session+'.json')).write_text(json.dumps(self.sweep,indent=2),encoding='utf-8')
                     except OSError:
                         self.sweep['assessment']+=' Could not save session summary.'
@@ -479,8 +488,9 @@ class CameraLab:
             x,y,a,b=regions['led']
             diff[int(y*h):min(h,round((y+b)*h)),int(x*w):min(w,round((x+a)*w))]=0
             key=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8]
+            self.ensure_storage()
             folder=self.root/key
-            folder.mkdir(parents=True)
+            folder.mkdir()
             peak=max((d['changed_pct'] for d in scores.values()),default=0)
             exposure_peak=max(exposure.values(),default=0)
             images_saved=session is None or max(peak,exposure_peak)>=minimum
