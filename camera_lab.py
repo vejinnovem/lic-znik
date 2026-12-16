@@ -208,6 +208,9 @@ class CameraLab:
         minimum=data.get('minimum_pct',1.0)
         hours=data.get('hours',4)
         repeat=data.get('repeat_ms',0)
+        baseline=data.get('baseline_ms',500)
+        quiet=data.get('quiet_s',5)
+        if type(baseline) is not int or not 100<=baseline<=5000 or type(quiet) is not int or not 0<=quiet<=180: raise ValueError('Invalid baseline or quiet wait.')
         if type(settle) is not int or not 0<=settle<=5000 or type(threshold) is not int or not 3<=threshold<=150:
             raise ValueError('Invalid settle time or LED threshold.')
         if type(minimum) not in (int,float) or not .01<=minimum<=100 or type(hours) not in (int,float) or not .01<=hours<=24:
@@ -215,23 +218,40 @@ class CameraLab:
         if type(repeat) is not int or not (repeat==0 or 100<=repeat<=1000): raise ValueError('Repeat: 0 or 100–1000 ms.')
         with bridge.lock:
             with self.lock:
-                if self.busy or not bridge.port or bridge.mock or bridge.beam.sock or bridge.demo or bridge.queue or bridge.maintenance:
-                    raise ValueError('Connect physical Arduino, stop telemetry/demo, and wait for queue to empty.')
+                if self.busy or not bridge.port or bridge.mock or bridge.maintenance or bridge.lab_active:
+                    raise ValueError('Connect physical Arduino and stop any active test.')
                 self.latest()
+                bridge.enter_discovery(queue_stop=False)
                 bridge.lab_active=True
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations')
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
-        threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat),daemon=True).start()
+        threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
 
-    def run_sweep(self, bridge, commands, regions, settle, threshold, g, minimum, hours, repeat):
+    @staticmethod
+    def quiet_verified(before, after):
+        a=dict(re.findall(r'(\w+)=([^ ]+)',before))
+        z=dict(re.findall(r'(\w+)=([^ ]+)',after))
+        return (a.get('BASE_TX')=='0' and z.get('BASE_TX')=='0'
+                and all(k in a and k in z and a[k]==z[k] for k in ('TX_OK','TX_FAIL')))
+
+    def run_sweep(self, bridge, commands, regions, settle, threshold, g, minimum, hours, repeat, baseline, quiet):
         started=time.monotonic()
         session=self.sweep['id']
         final='Done'
         try:
+            self.stage('Stopping all built-in CAN transmissions')
+            bridge.lab_exchange('STOP',self.cancel)
+            status=bridge.lab_exchange('STATUS',self.cancel)
+            self.stage('Waiting for cluster to settle in quiet mode')
+            if self.cancel.wait(max(.5,quiet)): raise ValueError('Cancelled.')
+            check=bridge.lab_exchange('STATUS',self.cancel)
+            if not self.quiet_verified(status,check):
+                raise ValueError('Background CAN not quiet; check firmware and power.')
+            with self.lock: self.sweep['quiet_verified']=True
             for cmd in commands:
                 if self.cancel.is_set(): final='Cancelled';break
                 if time.monotonic()-started>=hours*3600: final='Time limit reached';break
@@ -239,7 +259,7 @@ class CameraLab:
                 if shutil.disk_usage(self.root).free<512*1024*1024:
                     final='Stopped: less than 512 MiB free disk space';break
                 with self.lock: self.sweep['current']=cmd
-                result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat)
+                result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat,baseline if self.sweep['completed'] else max(baseline,2000))
                 if result.get('state')!='Done':
                     final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
                     break
@@ -249,12 +269,17 @@ class CameraLab:
                         self.sweep_hits.append(result)
                         self.sweep['hits']=len(self.sweep_hits)
                     self.sweep['elapsed_s']=round(time.monotonic()-started,1)
+                    n=self.sweep['completed']; hits=self.sweep['hits']
+                    self.sweep['latency_ms']=result.get('latency_ms')
+                    self.sweep['hit_pct']=round(100*hits/n,2)
+                    self.sweep['seconds_per_test']=round(self.sweep['elapsed_s']/n,2)
+                    self.sweep['assessment']=('Very few visual responses: possible missing wake/keepalive, wrong payload/DLC, or threshold; not proof of sleep.' if n>=100 and hits/n<=.01 else 'Visual candidates only; no proof of accepted signals.')
                 if result.get('cleanup_warning') or result.get('save_warning'):
                     final='Stopped: '+(result.get('cleanup_warning') or result.get('save_warning'));break
             else:
                 final='Done'
         except Exception as e:
-            final='Error: '+str(e)
+            final='Cancelled' if self.cancel.is_set() else 'Error: '+str(e)
         finally:
             with bridge.lock:
                 bridge.lab_active=False
@@ -264,6 +289,11 @@ class CameraLab:
                     self.sweep['elapsed_s']=round(time.monotonic()-started,1)
                     self.busy=False
                     self.result={'state':'Sweep finished','stage':final}
+                    try:
+                        self.root.mkdir(parents=True,exist_ok=True)
+                        (self.root/('sweep-'+session+'.json')).write_text(json.dumps(self.sweep,indent=2),encoding='utf-8')
+                    except OSError:
+                        self.sweep['assessment']+=' Could not save session summary.'
 
     def sweep_feed(self, offset):
         with self.lock:
@@ -272,7 +302,7 @@ class CameraLab:
     def stage(self, stage):
         with self.lock: self.result={'state':'Running','stage':stage}
 
-    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0):
+    def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0, baseline=2000):
         import cv2
         sent=False
         restore=None
@@ -282,6 +312,7 @@ class CameraLab:
             if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
             if cmd!='CALIBRATE' and 'READY=1' not in status: raise ValueError('CAN not ready.')
             fields=dict(re.findall(r'(\w+)=([^ ]+)',status))
+            if cmd.startswith(('RPM ','HIGHBEAM ')) and fields.get('BASE_TX')!='1': raise ValueError('Known E90 reference test needs E90 reference mode (NORMAL).')
             if cmd.startswith('RPM '): restore='RPM '+fields['RPM']
             if cmd.startswith('HIGHBEAM '): restore='HIGHBEAM '+str(int(bool(int(fields['LIGHTS'],16)&2)))
             bridge.lab_exchange('CAMLED 0',self.cancel)
@@ -289,7 +320,7 @@ class CameraLab:
             # Allow the video pipeline to drain before baseline; unknown long delay
             # is handled by checking off/on and requiring a falling edge.
             seq,_,frame=self.latest()
-            end=time.monotonic()+2
+            end=time.monotonic()+baseline/1000
             deadline=end+5
             values=[]
             while time.monotonic()<end or len(values)<3:
@@ -356,7 +387,7 @@ class CameraLab:
                     if not ok: raise ValueError('Image encoding failed.')
                     (folder/(name+'.png')).write_bytes(buf.tobytes())
             result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold)
-            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat)
+            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'))
             (folder/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         except Exception as e:
             result=dict(state='Error',error=str(e),command=cmd)

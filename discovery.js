@@ -72,6 +72,14 @@
       el('LedStatus').textContent='Queued: '+cmd+' — see Serial monitor for firmware reply.';
     } catch(e) {el('LedStatus').textContent=e.message;throw e;}
   }
+  async function quiet(){await request('quiet');el('Progress').textContent='STOP queued; waiting for quiet CAN status.';}
+  el('Quiet').onclick=()=>perform(quiet);
+  el('Reference').onclick=()=>perform(async()=>{if(working)throw Error('Test running.');await api('commands',{commands:['NORMAL','LIST']});el('Progress').textContent='E90 reference requested (background CAN enabled).';});
+  document.querySelector('nav button[data-tab="discovery"]').addEventListener('click',()=>{if(!working)perform(quiet);});
+  const sourceLog=document.getElementById('log');let logScheduled=false;
+  function mirrorLog(){if(logScheduled)return;logScheduled=true;requestAnimationFrame(()=>{logScheduled=false;if(!document.getElementById('discovery').classList.contains('active'))return;const target=el('Log');const top=target.scrollTop;target.replaceChildren(...Array.from(sourceLog.children).slice(-300).map(n=>n.cloneNode(true)));target.scrollTop=el('LogFollow').checked?target.scrollHeight:top;});}
+  new MutationObserver(mirrorLog).observe(sourceLog,{childList:true});
+  document.querySelector('nav button[data-tab="discovery"]').addEventListener('click',mirrorLog);
   el('LedOn').onclick=()=>perform(()=>led('CAMLED 1'));
   el('LedOff').onclick=()=>perform(()=>led('CAMLED 0'));
   el('LedPulse').onclick=()=>perform(()=>led('CAMLED PULSE 2000'));
@@ -113,15 +121,16 @@
     const elapsed=sw.elapsed_s||0;
     const remaining=sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
     el('SweepStatus').textContent=sw.state+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:'');
+    el('Assessment').textContent=(sw.quiet_verified?'Background CAN verified quiet. ':'Quiet CAN verification pending. ')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
     if(galleryOffset<sw.hits){
       const f=await api('discovery/sweep/feed?offset='+galleryOffset);
       if(f.session===gallerySession){for(const r of f.results)addGallery(r);galleryOffset+=f.results.length;}
     }
   }
   el('Sweep').onclick=()=>perform(async()=>{
-    for(const id of ['Settle','Threshold','Hours','Minimum'])if(!el(id).reportValidity())return;
+    for(const id of ['Settle','Threshold','Hours','Minimum','Baseline','QuietWait'])if(!el(id).reportValidity())return;
     if(!regions.led||Object.keys(regions).length<2)throw Error('Mark LED and at least one instrument region first.');
-    const data={first:el('First').value.trim(),last:el('Last').value.trim(),patterns:el('Patterns').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),hours:Number(el('Hours').value),minimum_pct:Number(el('Minimum').value),repeat_ms:Number(el('Repeat').value),settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value),rois:regions};
+    const data={first:el('First').value.trim(),last:el('Last').value.trim(),patterns:el('Patterns').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean),hours:Number(el('Hours').value),minimum_pct:Number(el('Minimum').value),repeat_ms:Number(el('Repeat').value),baseline_ms:Number(el('Baseline').value),quiet_s:Number(el('QuietWait').value),settle_ms:Number(el('Settle').value),threshold:Number(el('Threshold').value),rois:regions};
     await request('sweep',data);working=true;gallerySession=null;gallerySaved=false;el('SweepStatus').textContent='Starting sweep…';
   });
   el('SweepStop').onclick=()=>perform(()=>request('cancel'));
@@ -179,6 +188,8 @@
       el('Status').textContent=s.camera+(s.age_ms===null?'':' · newest frame '+s.age_ms+' ms ago');
       for(const id of ['Connect','Disconnect','Run','Calibrate','LedOn','LedOff','LedPulse','Reset','Remove'])el(id).disabled=working;
       el('Cancel').disabled=!working;
+      el('Quiet').disabled=working;el('Reference').disabled=working||!state.connected;
+      el('CanMode').textContent=state.connected?('Firmware: BASE_TX='+ (state.status?.BASE_TX??'?')+' · '+(state.status?.BASE_TX==='0'?'built-in CAN stopped':state.status?.BASE_TX==='1'?'background CAN active':'awaiting status')+' · TX_OK='+ (state.status?.TX_OK??'?')):'Arduino not connected';
       el('Sweep').disabled=working;el('SweepStop').disabled=!working||s.sweep?.state!=='Running';el('GallerySaved').disabled=working;
       await updateSweep(s.sweep);
       if(s.result){
