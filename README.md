@@ -1,4 +1,4 @@
-# lic-znik v0.15.0
+# lic-znik v0.15.1
 
 Use physical automotive instrument clusters with driving simulators. First supported profile: BMW E90 diesel UK (mph), Arduino Leonardo + Seeed CAN-BUS Shield V2 (MCP2515, 16 MHz, CS D9, 100 kb/s). First game integration: BeamNG.drive (OutGauge + optional Lua extension). For simulator setups only; do not connect this project to an operational vehicle.
 
@@ -39,12 +39,14 @@ Smoke test after flashing: check LED off at startup, CAMLED 1/0, STATUS, CAMLED 
 
 ## Discovery Lab (RTSP)
 
-1. Update to the branch containing Discovery Lab; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
+Manual LED buttons use a dedicated local endpoint without stopping game telemetry or requiring the bench confirmation checkbox. Confirmation remains required for calibration and CAN tests. The LED status text reports queue acceptance; check the serial monitor for firmware acknowledgement.
+
+1. Update to v0.15.1 or later; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
 2. Run CAMERA.bat once to install optional OpenCV (headless, FFmpeg backend), then restart lic-znik via START.bat. Existing simulator usage does not require OpenCV.
 3. Connect the real COM port, stop BeamNG telemetry and any demo, and wait for the serial queue to drain. Open the Discovery Lab tab.
 4. Enter the camera's RTSP URL (including credentials if needed), connect and wait for Live. Credentials are not saved by lic-znik. Keep the camera and lighting fixed. Prefer a low-latency substream and disable automatic exposure if possible.
-5. Confirm the isolated bench-cluster checkbox, turn the LED on manually, choose Sync LED, and drag a tight rectangle around it. Turn the LED off and wait for it to be visibly off. Mark RPM, speed, fuel, LCD, lights and any other regions. Regions are stored as normalised rectangles in this browser; re-mark them when changing camera placement.
-6. Run Calibrate. The test records an LED-off baseline, sends a bounded pulse, observes the rising and falling edge, then shows latency, before/after/difference images and ROI change scores. Repeat calibration to check jitter. Latency includes serial command handling and video pipeline, not just network latency.
+5. Turn the LED on manually, choose Sync LED, and drag a tight rectangle around it. Turn the LED off and wait for it to be visibly off. Mark RPM, speed, fuel, LCD, lights and any other regions. Regions are stored as normalised rectangles in this browser; re-mark them when changing camera placement.
+6. Confirm the isolated bench-cluster checkbox, then run Calibrate. The test records an LED-off baseline, sends a bounded pulse, observes the rising and falling edge, then shows latency, before/after/difference images and ROI change scores. Repeat calibration to check jitter. Latency includes serial command handling and video pipeline, not just network latency.
 7. For the first E90 test, use RPM 2000, with a settling interval of 1000 ms, after confirming ignition is on and the cluster is in NORMAL. The lab records baseline, sends the command, waits, then illuminates the marker and saves the observed frame. RPM is restored afterwards. Try HIGHBEAM 1 for a warning lamp test. A single raw TX frame can also be tested; firmware-reserved and diagnostic-range identifiers are rejected. The result is a visual comparison, not definitive proof of a signal mapping.
 8. Cancel a test if necessary. The LED pulse is firmware-bounded and the lab attempts to switch off the LED and restore supported controls. A cleanup warning means manual verification is required. Other serial controls and server restart are blocked during a test.
 
