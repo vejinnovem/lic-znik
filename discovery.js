@@ -108,11 +108,11 @@
   async function updateSweep(sw){
     if(!sw)return;
     if(gallerySession!==sw.id){gallerySession=sw.id;galleryOffset=0;gallerySaved=false;resetGallery();}
+    if(gallerySaved)return;
     el('SweepProgress').max=Math.max(1,sw.total);el('SweepProgress').value=sw.completed;
     const elapsed=sw.elapsed_s||0;
     const remaining=sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
     el('SweepStatus').textContent=sw.state+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:'');
-    if(gallerySaved)return;
     if(galleryOffset<sw.hits){
       const f=await api('discovery/sweep/feed?offset='+galleryOffset);
       if(f.session===gallerySession){for(const r of f.results)addGallery(r);galleryOffset+=f.results.length;}
@@ -126,9 +126,14 @@
   });
   el('SweepStop').onclick=()=>perform(()=>request('cancel'));
   el('GallerySaved').onclick=()=>perform(async()=>{
-    const j=await api('discovery/history');resetGallery();gallerySaved=true;
-    for(const r of [...(j.results||[])].reverse())addGallery(r);
-    el('SweepStatus').textContent='Saved image results: '+galleryIds.size+' (latest 200).';
+    resetGallery();gallerySaved=true;
+    let offset=0;
+    while(true){
+      const j=await api('discovery/history?offset='+offset),rows=j.results||[];
+      for(const r of rows)addGallery(r);
+      el('SweepStatus').textContent='Saved image results: '+galleryIds.size;
+      offset+=rows.length;if(rows.length<200)break;
+    }
   });
   function renderResult(result){
     el('Result').textContent=result?JSON.stringify(result,null,2):'No result.';
