@@ -658,12 +658,19 @@ class CameraLab:
                         self.sweep['raw_frames_ok']+=1
                 if result.get('rx_overflow_seen'):
                     with self.lock: self.sweep['rx_overflow_seen']=True
+                if result.get('optical_warning'):
+                    with self.lock: self.sweep['optical_warning']=result['optical_warning']
                 warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}),result.get('tx_failures',0) if tolerant and batch else 0,tolerant and bool(batch))
                 if warning:
                     with self.lock: self.sweep['can_warning']=warning
                     if not controls_only: health_failed=True
                 if result.get('state')!='Done':
-                    with self.lock: self.sweep['failed_command']=label; self.sweep['failed_result']=result
+                    with self.lock:
+                        self.sweep['failed_command']=label; self.sweep['failed_result']=result
+                        if result.get('partial_capture') and result.get('images_saved'):
+                            self.sweep_hits.append(result)
+                            self.sweep['hits']=len(self.sweep_hits)
+                            self.sweep['partial_evidence']=True
                     final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
                     break
                 with self.lock:
@@ -738,6 +745,38 @@ class CameraLab:
 
     def stage(self, stage):
         with self.lock: self.result={'state':'Running','stage':stage}
+
+    def save_capture(self,capture,key,cmd,reply,regions,settle,threshold,session,minimum,repeat,baseline,fields,pulse_mode,partial=False):
+        import cv2
+        base=capture.base
+        low=capture.low
+        after,scores,region_peaks,frames,lag,bright,peak_offset,exposure,heat=capture.result(allow_partial=partial)
+        self.stage('Saving peak reaction')
+        diff=self.max_diff(base,after)
+        h,w=diff.shape
+        x,y,a,b=regions['led']
+        diff[int(y*h):min(h,round((y+b)*h)),int(x*w):min(w,round((x+a)*w))]=0
+        folder=self.run_folder(session)
+        peak=max((d['changed_pct'] for d in scores.values()),default=0)
+        exposure_peak=max(exposure.values(),default=0)
+        images_saved=partial or session is None or max(peak,exposure_peak)>=minimum or (pulse_mode and bool(capture.change_events))
+        if images_saved:
+            for name,img in [('before',base),('after',after),('diff',diff),('heat',heat)]:
+                ok,buf=cv2.imencode('.png',img,[cv2.IMWRITE_PNG_COMPRESSION,1])
+                if not ok: raise ValueError('Image encoding failed.')
+                (folder/(key+'-'+name+'.png')).write_bytes(buf.tobytes())
+        event_files=[]
+        if pulse_mode and images_saved:
+            for i,img in enumerate(capture.event_images):
+                ok,buf=cv2.imencode('.jpg',img,[cv2.IMWRITE_JPEG_QUALITY,90])
+                if not ok: raise ValueError('Event image encoding failed.')
+                name=key+'-event-'+str(i)+'.jpg'
+                (folder/name).write_bytes(buf.tobytes())
+                event_files.append(name)
+        result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold,event_files=event_files)
+        result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-exposure',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks,region_exposure_pct=exposure,exposure_changed_pct=exposure_peak,heat_saved=images_saved)
+        if partial: result['partial_capture']=True
+        return result
 
     def run(self, bridge, cmd, regions, settle, threshold, g, session=None, minimum=0, repeat=0, baseline=2000, batch=None, gap_ms=50,pulse_mode=False,tolerant=False):
         import cv2
@@ -877,33 +916,17 @@ class CameraLab:
                         raise ValueError('Camera disconnected or stalled.')
                 self.cancel.wait(.01)
             self.detach_capture(capture)
-            after,scores,region_peaks,frames,lag,bright,peak_offset,exposure,heat=capture.result()
-            self.stage('Saving peak reaction')
-            diff=self.max_diff(base,after)
-            h,w=diff.shape
-            x,y,a,b=regions['led']
-            diff[int(y*h):min(h,round((y+b)*h)),int(x*w):min(w,round((x+a)*w))]=0
-            folder=self.run_folder(session)
-            peak=max((d['changed_pct'] for d in scores.values()),default=0)
-            exposure_peak=max(exposure.values(),default=0)
-            images_saved=session is None or max(peak,exposure_peak)>=minimum or (pulse_mode and bool(capture.change_events))
-            if images_saved:
-                for name,img in [('before',base),('after',after),('diff',diff),('heat',heat)]:
-                    ok,buf=cv2.imencode('.png',img)
-                    if not ok: raise ValueError('Image encoding failed.')
-                    (folder/(key+'-'+name+'.png')).write_bytes(buf.tobytes())
-            event_files=[]
-            if pulse_mode and images_saved:
-                for i,img in enumerate(capture.event_images):
-                    ok,buf=cv2.imencode('.jpg',img,[cv2.IMWRITE_JPEG_QUALITY,90])
-                    if not ok: raise ValueError('Event image encoding failed.')
-                    name=key+'-event-'+str(i)+'.jpg'
-                    (folder/name).write_bytes(buf.tobytes())
-                    event_files.append(name)
-            result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold,event_files=event_files)
-            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-exposure',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks,region_exposure_pct=exposure,exposure_changed_pct=exposure_peak,heat_saved=images_saved)
+            result=self.save_capture(capture,key,cmd,reply,regions,settle,threshold,session,minimum,repeat,baseline,fields,pulse_mode)
         except Exception as e:
             result=dict(state='Error',id=key,error=str(e),command=cmd,session=session,reply=reply,sent=sent,images_saved=False,repeat_ms=repeat,settle_ms=settle,baseline_ms=baseline,threshold=threshold)
+            self.detach_capture(capture)
+            if capture is not None and capture.frames and capture.best is not None:
+                try:
+                    evidence=self.save_capture(capture,key,cmd,reply,regions,settle,threshold,session,minimum,repeat,baseline,fields,pulse_mode,partial=True)
+                    evidence.update(state='Error',error=str(e),sent=sent)
+                    result=evidence
+                except Exception as save_error:
+                    result['partial_save_warning']='Partial evidence unavailable: '+type(save_error).__name__
         finally:
             self.detach_capture(capture)
             cleanup=[]
@@ -966,7 +989,7 @@ class CameraLab:
                         for line in fp:
                             try: result=json.loads(line)
                             except ValueError: continue
-                            if isinstance(result,dict) and result.get('state')=='Done' and result.get('images_saved') is True:
+                            if isinstance(result,dict) and (result.get('state')=='Done' or result.get('partial_capture') is True) and result.get('images_saved') is True:
                                 rows.append(result)
                 except OSError: continue
         rows.sort(key=lambda r:r.get('id',''),reverse=True)
