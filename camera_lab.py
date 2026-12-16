@@ -264,11 +264,32 @@ class CameraLab:
                 if 'CAMLED=0' not in bridge.lab_exchange('STATUS',threading.Event()): cleanup.append('LED off verification')
             except Exception: cleanup.append('LED off verification')
             if cleanup: result['cleanup_warning']='Could not confirm: '+', '.join(cleanup)+'. Check Arduino manually.'
+            if result.get('id'):
+                try:
+                    p=self.root/result['id']/'result.json'
+                    tmp=p.with_suffix('.tmp')
+                    tmp.write_text(json.dumps(result,indent=2),encoding='utf-8')
+                    tmp.replace(p)
+                except OSError:
+                    result['save_warning']='Could not update result metadata.'
             with bridge.lock:
                 bridge.lab_active=False
                 with self.lock:
                     self.result=result
                     self.busy=False
+
+    def history(self, limit=200):
+        if not self.root.is_dir(): return []
+        rows=[]
+        for folder in sorted(self.root.iterdir(),key=lambda p:p.name,reverse=True):
+            if not folder.is_dir() or not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',folder.name): continue
+            try:
+                result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
+                if not isinstance(result,dict) or result.get('id')!=folder.name or result.get('state')!='Done': continue
+                rows.append(result)
+            except (OSError,ValueError): continue
+            if len(rows)>=limit: break
+        return rows
 
     def image(self,key,name):
         if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or name not in ('before','after','diff'):
