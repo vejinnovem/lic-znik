@@ -351,7 +351,9 @@ class CameraLab:
 
     def snapshot(self):
         with self.lock:
-            return dict(camera=self.state,seq=self.seq,age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,busy=self.busy,result=self.result,sweep=dict(self.sweep) if self.sweep else None,camera_diagnostics=self.camera_diagnostics())
+            capture=self.capture
+            analysis=dict(received=capture.input_frames,processed=capture.processed_frames,dropped=capture.dropped_frames) if capture else None
+            return dict(analysis_progress=analysis,camera=self.state,seq=self.seq,age_ms=round((time.monotonic()-self.when)*1000) if self.frame is not None else None,busy=self.busy,result=self.result,sweep=dict(self.sweep) if self.sweep else None,camera_diagnostics=self.camera_diagnostics())
 
     def latest(self):
         with self.lock:
@@ -541,7 +543,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -645,17 +647,20 @@ class CameraLab:
                     final='Stopped: less than 512 MiB free disk space';break
                 batch=cmd if isinstance(cmd,list) else None
                 label=(('PULSE ' if self.sweep.get('pulse_mode') else 'RAPID ')+batch[0].split()[1]+'–'+batch[-1].split()[1]+' ('+str(len(batch))+' frames)') if batch else cmd
-                with self.lock: self.sweep['current']=label
+                with self.lock:
+                    self.sweep.update(current=label,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=len(batch) if batch else int(cmd!='CALIBRATE'))
                 result=self.run(bridge,label,regions,settle,threshold,g,session,minimum,0 if batch else repeat,baseline if self.sweep['completed'] else max(baseline,2000),batch=batch,gap_ms=self.sweep['gap_ms'],pulse_mode=bool(batch and self.sweep.get('pulse_mode')),tolerant=bool(batch and tolerant))
                 if batch:
                     with self.lock:
                         self.sweep['raw_frames_attempted']+=len(result.get('tx_timeline',[]))
                         self.sweep['raw_frames_ok']+=sum(1 for x in result.get('tx_timeline',[]) if x.get('reply')=='TX RESULT=0')
                         self.sweep['raw_frames_failed']+=result.get('tx_failures',0)
+                        self.sweep.update(current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0)
                 elif cmd!='CALIBRATE' and result.get('state')=='Done':
                     with self.lock:
                         self.sweep['raw_frames_attempted']+=1
                         self.sweep['raw_frames_ok']+=1
+                        self.sweep.update(current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0)
                 if result.get('rx_overflow_seen'):
                     with self.lock: self.sweep['rx_overflow_seen']=True
                 if result.get('optical_warning'):
@@ -729,6 +734,7 @@ class CameraLab:
                 with self.lock:
                     self.sweep['state']=final
                     self.sweep['current']=''
+                    self.sweep['current_tx_total']=0
                     self.sweep['elapsed_s']=round(time.monotonic()-started,1)
                     self.sweep['camera_diagnostics']=self.camera_diagnostics()
                     self.busy=False
@@ -828,7 +834,7 @@ class CameraLab:
             bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
             # Optical lead: allow the camera at least a frame to see the LED
             # before the cluster can react (without waiting for network latency).
-            if self.cancel.wait(.4 if pulse_mode else .15): raise ValueError('Cancelled.')
+            if self.cancel.wait(.4 if pulse_mode else .25 if batch else .15): raise ValueError('Cancelled.')
             if pulse_mode:
                 bridge.lab_exchange('CAMLED 0',self.cancel)
                 if self.cancel.wait(.15): raise ValueError('Cancelled.')
@@ -870,6 +876,11 @@ class CameraLab:
                                 if problem:
                                     tx_error=problem; failed_frame=frame_cmd
                     entry['end_ms']=round((time.monotonic()-start)*1000)
+                    if session is not None:
+                        with self.lock:
+                            self.sweep['current_tx_attempted']=len(tx_timeline)
+                            self.sweep['current_tx_ok']+=int(entry.get('reply')=='TX RESULT=0')
+                            self.sweep['current_tx_failed']=tx_failures
                     if pulse_mode:
                         # Keep a visible pulse even when TX finishes in a few ms.
                         left=max(0,.12-(time.monotonic()-start-entry['led_on_ms']/1000))
@@ -895,7 +906,9 @@ class CameraLab:
                 with self.lock:
                     if g!=self.generation or self.state!='Live' or now-self.when>3:
                         raise ValueError('Camera disconnected or stalled.')
-                if now>=until and rise is not None: break
+                # Block TX and settling are independent of camera delivery; the
+                # delayed rising/falling edges are drained after the LED is off.
+                if now>=until and (rise is not None or (batch and not pulse_mode)): break
                 if repeat and cmd!='CALIBRATE' and now>=next_tx and now<until:
                     bridge.lab_exchange(cmd,self.cancel)
                     next_tx=time.monotonic()+repeat/1000

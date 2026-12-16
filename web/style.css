@@ -31,3 +31,5 @@ header,.topline,nav{padding-left:16px;padding-right:16px}
 .discRight>.card{min-width:0;margin:0}
 .discRight #discLog{height:260px;min-height:180px;max-height:45vh;flex:none}
 @media(max-width:950px){.discTop,.discControls{grid-template-columns:1fr}#discLog{height:300px;flex:auto}}
+
+.discProgress{display:grid;gap:4px;margin:12px 0}.discProgress label{display:flex;justify-content:space-between;gap:8px;font-size:12px}.discProgress label span{font-variant-numeric:tabular-nums;text-align:right}.discProgress progress{width:100%;height:10px;margin-bottom:6px}
