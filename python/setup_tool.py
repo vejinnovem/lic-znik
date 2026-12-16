@@ -71,7 +71,7 @@ def flash(port):
         except (OSError,ValueError): port=''
         port=input(f'Arduino Leonardo port [{port or "none"}]: ').strip() or port
     if port not in ports or not re.fullmatch(r'COM[1-9][0-9]*',port,re.I): raise ValueError('Select an available Leonardo COM port.')
-    if not confirm(f'Flash E90 firmware v0.4.3 to Leonardo {port} ({ports[port]})?'):
+    if not confirm(f'Flash E90 firmware v0.4.4 to Leonardo {port} ({ports[port]})?'):
         print('Flash cancelled.'); return
     def run(*args): subprocess.run([cli,*args],check=True)
     run('core','update-index'); run('core','install','arduino:avr'); run('lib','update-index'); run('lib','install','mcp_can@1.5.1')

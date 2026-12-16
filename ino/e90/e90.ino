@@ -651,7 +651,7 @@ void result(bool ok) {
 }
 
 void help() {
-  Serial.println(F("=== E90 SERIAL LAB v0.4.3 ==="));
+  Serial.println(F("=== E90 SERIAL LAB v0.4.4 ==="));
   Serial.println(F("HELP | STATUS | NORMAL | STOP | CANRESET | CLOCKOFF"));
   Serial.println(F("IGN 0/1 | RPM 0..6000"));
   Serial.println(F("SPEED 0..260/OFF"));
@@ -668,7 +668,7 @@ void help() {
   Serial.println(F("HANDBRAKE 0/1"));
   Serial.println(F("TIME HH:MM:SS | DATE YYYY-MM-DD"));
   Serial.println(F("CC ID_DECIMAL 0/1"));
-  Serial.println(F("TX ID BYTE..."));
+  Serial.println(F("TX ID [0..8 BYTES]"));
   Serial.println(F("ADD ID PERIOD_MS BYTE..."));
   Serial.println(F("DEL ID | LIST | CLEAR | RX 0/1"));
   Serial.println(F("CAMLED 0/1 | CAMLED PULSE 1..60000"));
@@ -676,7 +676,7 @@ void help() {
 
 void status() {
   Serial.print(F("READY=")); Serial.print(ready);
-  Serial.print(F(" FW=0.4.3"));
+  Serial.print(F(" FW=0.4.4"));
   Serial.print(F(" IGN=")); Serial.print(ign);
   Serial.print(F(" BASE_TX=")); Serial.print(baseTx);
   Serial.print(F(" RPM=")); Serial.print(rpm);
@@ -1140,7 +1140,7 @@ void command(char *s) {
   if (add || send) {
     byte first = add ? 3 : 2;
 
-    if (argc <= first ||
+    if (argc < first || (add && argc == first) ||
         argc - first > 8 ||
         !number(argv[1], 16, 0x7FF, id) ||
         (add && (!number(argv[2], 10, 60000, period)
@@ -1150,7 +1150,9 @@ void command(char *s) {
       return;
     }
 
-    if (reservedID(id)) {
+    // A one-shot raw TX can use the built-in IDs only with the scheduler
+    // stopped and no competing slot/clock. ADD retains the old restriction.
+    if (reservedID(id) && !(send && !baseTx && !ign && !clockEnabled && findSlot(id) < 0)) {
       Serial.println(F("ERR RESERVED ID"));
       return;
     }

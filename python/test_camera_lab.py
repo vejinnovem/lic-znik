@@ -64,6 +64,24 @@ class CameraLabTests(unittest.TestCase):
         for bad in ({'first':'700','last':'7FF','patterns':['00']},{'first':'100','last':'0FF','patterns':['00']},{'first':'000','last':'001','patterns':['GG']}):
             with self.assertRaises(ValueError): CameraLab.sweep_plan(bad)
 
+    def test_payload_templates(self):
+        patterns=['EMPTY','00*','FF*','55*','AA*','01+','80+']
+        payloads=CameraLab.expand_patterns(patterns)
+        self.assertEqual(len(payloads),49)
+        self.assertEqual({len(p.split()) for p in payloads},set(range(9)))
+        self.assertIn('01 00 00 00 00',payloads)
+        self.assertIn('80 00',payloads)
+        self.assertEqual(CameraLab.expand_patterns(['EMPTY','EMPTY','00*','00']),['']+[' '.join(['00']*n) for n in range(1,9)])
+        for bad in (['GG*'],['00 00*'],[''],['00 00 00 00 00 00 00 00 00']):
+            with self.assertRaises(ValueError): CameraLab.expand_patterns(bad)
+        plan=CameraLab.sweep_plan(dict(first='130',last='130',mode='cold',patterns=patterns))
+        self.assertEqual(len(plan),49)
+        self.assertEqual(plan[0],'TX 130')
+        self.assertIn('TX 130 01 00 00 00 00',plan)
+        with self.assertRaises(ValueError): CameraLab.sweep_plan(dict(first='130',last='130',mode='profile',patterns=patterns))
+        self.assertEqual(CameraLab.command('TX 130 45 40 21 8F E2',cold=True),'TX 130 45 40 21 8F E2')
+        self.assertEqual(CameraLab.command('TX 001'),'TX 001')
+
     def test_profile_modes(self):
         plan={'first':'21A','last':'21B','patterns':['00']}
         self.assertEqual(CameraLab.sweep_plan(dict(plan,mode='profile')),['TX 21B 00'])
@@ -80,7 +98,7 @@ class CameraLabTests(unittest.TestCase):
         with self.assertRaises(ValueError): CameraLab.rapid_groups(commands,1)
 
     def test_cold_tx_tolerance(self):
-        good=dict(READY='1',FW='0.4.3',CANCTRL='0F',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
+        good=dict(READY='1',FW='0.4.4',CANCTRL='0F',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
         fail=dict(good,TEC='8',TX_FAIL='1')
         self.assertTrue(CameraLab.can_health(fail))
         self.assertEqual(CameraLab.can_health(fail,True),'')
@@ -164,7 +182,7 @@ class CameraLabTests(unittest.TestCase):
         self.assertEqual(CameraLab.control_assessment(dict(sweep,control_hits=0)),('',False))
 
     def test_can_health(self):
-        good=dict(READY='1',FW='0.4.3',CANCTRL='08',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
+        good=dict(READY='1',FW='0.4.4',CANCTRL='08',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
         self.assertEqual(CameraLab.can_health(good),'')
         self.assertEqual(CameraLab.can_trial_warning(good,good),'')
         for bad in (dict(good,CANCTRL='18'),dict(good,TEC='23'),dict(good,EFLG='20'),dict(good,CANSTAT='40'),dict(good,FW='0.4.2')):
