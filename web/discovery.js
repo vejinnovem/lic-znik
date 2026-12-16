@@ -102,8 +102,9 @@
     const card=document.createElement('article');card.className='discSweepRow';
     const title=document.createElement('div');title.className='discSweepTitle';
     const scores=Object.entries(r.scores||{}).sort((a,b)=>b[1].changed_pct-a[1].changed_pct);
-    title.textContent=(r.trial_kind==='control'||r.command==='CALIBRATE'?'CONTROL — no test frame · ':r.trial_kind==='rapid'?'RANGE CANDIDATE · ':'')+r.command+' · '+r.latency_ms+' ms · '+(r.frames_analyzed==null?'':r.frames_analyzed+' frames · exposure '+r.exposure_changed_pct+'% · ')+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
+    title.textContent=(r.partial_capture?'INCOMPLETE CAPTURE · ':'')+(r.trial_kind==='control'||r.command==='CALIBRATE'?'CONTROL — no test frame · ':r.trial_kind==='rapid'?'RANGE CANDIDATE · ':'')+r.command+' · '+r.latency_ms+' ms · '+(r.frames_analyzed==null?'':r.frames_analyzed+' frames · exposure '+r.exposure_changed_pct+'% · ')+scores.slice(0,4).map(([k,v])=>k+' '+Number(v.changed_pct).toFixed(2)+'%').join(' | ')+' · '+r.id;
     card.append(title);
+    if(r.partial_capture||r.optical_warning){const note=document.createElement('p');note.className='hint';note.textContent=[r.partial_capture?r.error:null,r.optical_warning].filter(Boolean).join(' · ');card.append(note);}
     if(r.trial_kind==='rapid'){
       const details=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');
       summary.textContent='Attempted '+(r.tx_timeline||[]).length+'/'+(r.batch_commands||[]).length+' frames · '+(r.tx_failures||0)+' TX failures'+(r.tx_error?' · '+r.tx_error:'')+' · peak '+r.peak_offset_ms+' ms after optical rise';
@@ -138,7 +139,7 @@
     const elapsed=sw.elapsed_s||0;
     const remaining=sw.state==='Running'&&sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
     el('SweepStatus').textContent=sw.state+' · '+(sw.mode||'cold')+' · '+sw.completed+'/'+sw.total+' · '+(sw.raw_hits??sw.hits)+(sw.rapid?' block candidates · ':' raw candidates · ')+(sw.control_hits||0)+' control candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:sw.failed_command?' · failed: '+sw.failed_command:'');
-    el('Assessment').textContent=(sw.profile_verified?'E90 background verified. ':sw.quiet_verified?'Background CAN verified quiet. ':'Background verification pending. ')+('control '+(sw.control_completed||0)+'/'+(sw.control_total||0)+'; candidates '+(sw.control_hits||0)+'; max '+(sw.control_max_pct||0)+'%. Raw '+(sw.raw_completed||0)+'. ')+(sw.rapid?'Rapid: '+sw.raw_frames_attempted+'/'+sw.planned_raw_frames+' frames attempted, '+sw.raw_frames_ok+' reported OK, '+(sw.raw_frames_failed||0)+' TX failures; '+(sw.consecutive_tx_errors||0)+' consecutive. ':'')+(sw.control_warning?sw.control_warning+' ':'')+(sw.can_warning?'CAN: '+sw.can_warning+'. ':'')+(sw.rx_overflow_seen?'RX buffer overflow flagged (possibly latched); received-frame log may be incomplete. ':'')+(sw.health_stop?sw.health_stop+' ':'')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
+    el('Assessment').textContent=(sw.profile_verified?'E90 background verified. ':sw.quiet_verified?'Background CAN verified quiet. ':'Background verification pending. ')+('control '+(sw.control_completed||0)+'/'+(sw.control_total||0)+'; candidates '+(sw.control_hits||0)+'; max '+(sw.control_max_pct||0)+'%. Raw '+(sw.raw_completed||0)+'. ')+(sw.rapid?'Rapid: '+sw.raw_frames_attempted+'/'+sw.planned_raw_frames+' frames attempted, '+sw.raw_frames_ok+' reported OK, '+(sw.raw_frames_failed||0)+' TX failures; '+(sw.consecutive_tx_errors||0)+' consecutive. ':'')+(sw.optical_warning?sw.optical_warning+' ':'')+(sw.partial_evidence?'Partial evidence saved; incomplete block not counted as completed. ':'')+(sw.control_warning?sw.control_warning+' ':'')+(sw.can_warning?'CAN: '+sw.can_warning+'. ':'')+(sw.rx_overflow_seen?'RX buffer overflow flagged (possibly latched); received-frame log may be incomplete. ':'')+(sw.health_stop?sw.health_stop+' ':'')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
     if(galleryOffset<sw.hits){
       const f=await api('discovery/sweep/feed?offset='+galleryOffset);
       if(f.session===gallerySession){for(const r of f.results)addGallery(r);galleryOffset+=f.results.length;}
@@ -207,7 +208,8 @@
     try{
       const s=await api('discovery/state');working=s.busy;
       if(!historyLoaded)await refreshHistory();
-      el('Status').textContent=s.camera+(s.age_ms===null?'':' · newest frame '+s.age_ms+' ms ago');
+      const d=s.camera_diagnostics||{};
+      el('Status').textContent=s.camera+(s.age_ms===null?'':' · newest frame '+s.age_ms+' ms ago')+(d.decoded_fps==null?'':' · RTSP '+d.decoded_fps+' fps')+(d.analysis_fps==null?'':' · analysis '+d.analysis_fps+' fps')+(d.last_analysis_ms==null?'':' · '+d.last_analysis_ms+' ms/frame')+' · queue '+(d.queue_depth??0)+'/'+(d.queue_limit??8)+' · dropped '+(d.dropped_frames??0)+(s.camera!=='Live'&&picture?' · last image (not live)':'');
       for(const id of ['Connect','Disconnect','Run','Calibrate','LedOn','LedOff','LedPulse','Reset','Remove'])el(id).disabled=working;
       el('Cancel').disabled=!working;
       el('Quiet').disabled=working;el('Reference').disabled=working||!state.connected;
@@ -236,7 +238,7 @@
           if(canvas.width!==bitmap.width||canvas.height!==bitmap.height){canvas.width=bitmap.width;canvas.height=bitmap.height;}
           redraw();
         }
-      } else if(s.camera!=='Live'&&picture){picture.close();picture=null;lastSeq=-1;redraw();}
+      } else if(s.camera==='Disconnected'&&picture){picture.close();picture=null;lastSeq=-1;redraw();}
     }catch(e){el('Status').textContent='Discovery unavailable';}
     finally{busy=false;}
   }
