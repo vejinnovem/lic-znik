@@ -426,16 +426,16 @@ class CameraLab:
         return float(cls.crop(frame,box).max(axis=2).mean())
 
     @staticmethod
-    def command(raw):
+    def command(raw, cold=False):
         if not isinstance(raw,str): raise ValueError('Invalid command.')
         raw=' '.join(raw.upper().split())
         if raw in ('CALIBRATE','HIGHBEAM 0','HIGHBEAM 1'): return raw
         if re.fullmatch(r'RPM [0-9]{1,4}',raw) and int(raw.split()[1])<=6000: return raw
-        if re.fullmatch(r'TX [0-9A-F]{1,3}( [0-9A-F]{2}){1,8}',raw):
+        if re.fullmatch(r'TX [0-9A-F]{1,3}( [0-9A-F]{2}){0,8}',raw):
             fid=int(raw.split()[1],16)
-            if fid<0x700 and fid not in (0x130,0x0AA,0x1A6,0x349,0x19E,0x0C0,0x0D7,0x1FB,0x1D0,0x1D2):
+            if fid<0x700 and (cold or fid not in (0x130,0x0AA,0x1A6,0x349,0x19E,0x0C0,0x0D7,0x1FB,0x1D0,0x1D2)):
                 return raw
-        raise ValueError('Use CALIBRATE, RPM 0..6000, HIGHBEAM 0/1 or a standard TX frame below 0x700 (firmware-reserved IDs excluded).')
+        raise ValueError('Use CALIBRATE, RPM 0..6000, HIGHBEAM 0/1 or a standard TX frame below 0x700 with 0–8 data bytes (reserved IDs allowed only in cold sweep).')
 
     def start(self, bridge, data):
         import cv2
@@ -462,6 +462,29 @@ class CameraLab:
     # Cyclic IDs emitted by NORMAL (including ADD slots) must not be fuzzed concurrently.
     PROFILE_IDS=frozenset((0x130,0x0AA,0x1A6,0x349,0x19E,0x0C0,0x0D7,0x1FB,0x1D0,0x1D2,0x39E,0x0C4,0x12F,0x381,0x1F6,0x21A,0x34F,0x202,0x592))
 
+    @staticmethod
+    def expand_patterns(patterns):
+        if not isinstance(patterns,list) or not 1<=len(patterns)<=32:
+            raise ValueError('Enter 1–32 payload templates.')
+        expanded=[]
+        for pattern in patterns:
+            if not isinstance(pattern,str): raise ValueError('Invalid payload.')
+            p=' '.join(pattern.upper().split())
+            m=re.fullmatch(r'([0-9A-F]{2})([+*])',p)
+            if p=='EMPTY':
+                values=['']
+            elif m:
+                byte,op=m.groups()
+                values=[' '.join([byte]*n if op=='*' else [byte]+['00']*(n-1)) for n in range(1,9)]
+            elif re.fullmatch(r'[0-9A-F]{2}( [0-9A-F]{2}){0,7}',p):
+                values=[p]
+            else:
+                raise ValueError('Use EMPTY, XX*, XX+ or 1–8 literal hex bytes.')
+            for value in values:
+                if value not in expanded: expanded.append(value)
+        # Interleave DLCs, rather than testing all templates of one kind first.
+        return sorted(expanded,key=lambda x:len(x.split()))
+
     @classmethod
     def sweep_plan(cls, data):
         mode=data.get('mode','profile')
@@ -475,19 +498,12 @@ class CameraLab:
             raise ValueError('Enter hexadecimal start/end IDs.')
         first,last=int(first,16),int(last,16)
         if not 0<=first<=last<=0x6FF: raise ValueError('Use IDs 000–6FF.')
-        if not isinstance(patterns,list) or not 1<=len(patterns)<=32: raise ValueError('Enter 1–32 payload patterns.')
-        clean=[]
-        for p in patterns:
-            if not isinstance(p,str): raise ValueError('Invalid payload.')
-            p=' '.join(p.upper().split())
-            if not re.fullmatch(r'[0-9A-F]{2}( [0-9A-F]{2}){0,7}',p): raise ValueError('Payload must contain 1–8 hex bytes.')
-            if p not in clean: clean.append(p)
+        clean=cls.expand_patterns(patterns)
         commands=[]
         for fid in range(first,last+1):
             if mode=='profile' and fid in cls.PROFILE_IDS: continue
-            for p in clean:
-                try: commands.append(cls.command(f'TX {fid:03X} {p}'))
-                except ValueError: continue
+            for payload in clean:
+                commands.append(cls.command(('TX %03X'%fid+(' '+payload if payload else '')),cold=mode=='cold'))
         if not commands: raise ValueError('No eligible CAN IDs in range.')
         return commands
 
@@ -516,6 +532,7 @@ class CameraLab:
         if type(block_size) is not int or not 2<=block_size<=32: raise ValueError('Rapid block: 2–32 frames.')
         if mode.startswith('control-'): rapid=False; pulse_mode=False
         planned_raw=0 if mode.startswith('control-') else len(commands)
+        payloads=[] if mode.startswith('control-') else self.expand_patterns(data.get('patterns'))
         if rapid: commands=self.rapid_groups(commands,block_size)
         if not mode.startswith('control-'): commands=['CALIBRATE']*controls+commands
         profile=mode in ('profile','control-profile')
@@ -543,7 +560,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,payload_count=len(payloads),payload_dlcs=sorted({len(p.split()) for p in payloads}),raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -563,7 +580,7 @@ class CameraLab:
     def can_health(fields, tolerant=False):
         try:
             if fields.get('READY')!='1': return 'CAN not ready'
-            if fields.get('FW')!='0.4.3': return 'Flash firmware v0.4.3 first'
+            if fields.get('FW')!='0.4.4': return 'Flash firmware v0.4.4 first'
             if int(fields['CANCTRL'],16)&0x10: return 'MCP2515 ABAT still set'
             if int(fields['CANSTAT'],16)&0xE0: return 'MCP2515 not in normal mode'
             tec=int(fields['TEC']); rec=int(fields['REC']); flags=int(fields['EFLG'],16)
@@ -605,7 +622,7 @@ class CameraLab:
         try:
             initial=self.can_fields(bridge.lab_exchange('STATUS',self.cancel))
             with self.lock: self.sweep['can_initial']=initial
-            if initial.get('FW')!='0.4.3': raise ValueError('Flash firmware v0.4.3 first.')
+            if initial.get('FW')!='0.4.4': raise ValueError('Flash firmware v0.4.4 first.')
             # A single start-of-session reset clears stale noncritical TEC,
             # without concealing repeated communication failures during the sweep.
             if not profile and not controls_only and self.can_health(initial) and not self.can_health(initial,True):
@@ -801,7 +818,7 @@ class CameraLab:
         consecutive=self.sweep.get('consecutive_tx_errors',0) if batch and session is not None else 0
         try:
             status=bridge.lab_exchange('STATUS',self.cancel)
-            if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.2 first.')
+            if 'CAMLED=' not in status: raise ValueError('Flash firmware v0.4.4 first.')
             if cmd!='CALIBRATE' and 'READY=1' not in status: raise ValueError('CAN not ready.')
             fields=dict(re.findall(r'(\w+)=([^ ]+)',status))
             if session is not None and cmd!='CALIBRATE':
