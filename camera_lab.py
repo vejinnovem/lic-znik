@@ -316,8 +316,16 @@ class CameraLab:
                 g=self.generation
         threading.Thread(target=self.run,args=(bridge,cmd,regions,settle,threshold,g),daemon=True).start()
 
+    # Cyclic IDs emitted by NORMAL (including ADD slots) must not be fuzzed concurrently.
+    PROFILE_IDS=frozenset((0x130,0x0AA,0x1A6,0x349,0x19E,0x0C0,0x0D7,0x1FB,0x1D0,0x1D2,0x39E,0x0C4,0x12F,0x381,0x1F6,0x21A,0x34F,0x202,0x592))
+
     @classmethod
     def sweep_plan(cls, data):
+        mode=data.get('mode','profile')
+        if mode not in ('profile','cold','control-profile','control-cold'): raise ValueError('Invalid sweep mode.')
+        controls=data.get('controls',3)
+        if type(controls) is not int or not 1<=controls<=100: raise ValueError('Use 1–100 control trials.')
+        if mode.startswith('control-'): return ['CALIBRATE']*controls
         first,last=data.get('first'),data.get('last')
         patterns=data.get('patterns')
         if not isinstance(first,str) or not isinstance(last,str) or not re.fullmatch(r'[0-9A-Fa-f]{1,3}',first) or not re.fullmatch(r'[0-9A-Fa-f]{1,3}',last):
@@ -333,6 +341,7 @@ class CameraLab:
             if p not in clean: clean.append(p)
         commands=[]
         for fid in range(first,last+1):
+            if mode=='profile' and fid in cls.PROFILE_IDS: continue
             for p in clean:
                 try: commands.append(cls.command(f'TX {fid:03X} {p}'))
                 except ValueError: continue
@@ -344,6 +353,10 @@ class CameraLab:
         regions=self.rois(data.get('rois'))
         if len(regions)<2: raise ValueError('Mark at least one instrument region as well as LED.')
         commands=self.sweep_plan(data)
+        mode=data.get('mode','profile')
+        controls=data.get('controls',3)
+        if not mode.startswith('control-'): commands=['CALIBRATE']*controls+commands
+        profile=mode in ('profile','control-profile')
         settle=data.get('settle_ms',1000)
         threshold=data.get('threshold',20)
         minimum=data.get('minimum_pct',1.0)
@@ -363,12 +376,12 @@ class CameraLab:
                     raise ValueError('Connect physical Arduino and stop any active test.')
                 self.ensure_storage()
                 self.latest()
-                bridge.enter_discovery(queue_stop=False)
+                bridge.enter_discovery(queue_stop=False,profile=profile)
                 bridge.lab_active=True
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations')
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -380,20 +393,65 @@ class CameraLab:
         return (a.get('BASE_TX')=='0' and z.get('BASE_TX')=='0'
                 and all(k in a and k in z and a[k]==z[k] for k in ('TX_OK','TX_FAIL')))
 
+    @staticmethod
+    def can_fields(status):
+        return dict(re.findall(r'(\w+)=([^ ]+)',status))
+
+    @staticmethod
+    def can_health(fields):
+        try:
+            if fields.get('READY')!='1': return 'CAN not ready'
+            if fields.get('FW')!='0.4.3': return 'Flash firmware v0.4.3 first'
+            if int(fields['CANCTRL'],16)&0x10: return 'MCP2515 ABAT still set'
+            if int(fields['CANSTAT'],16)&0xE0: return 'MCP2515 not in normal mode'
+            if int(fields['TEC']) or int(fields['REC']) or int(fields['EFLG'],16):
+                return 'CAN errors: TEC='+fields['TEC']+' REC='+fields['REC']+' EFLG='+fields['EFLG']
+        except (KeyError,ValueError): return 'Incomplete CAN diagnostics'
+        return ''
+
+    @classmethod
+    def can_trial_warning(cls, before, after):
+        warning=cls.can_health(after)
+        if warning: return warning
+        try:
+            if int(after['TX_FAIL'])!=int(before['TX_FAIL']): return 'TX_FAIL changed during observation'
+        except (KeyError,ValueError): return 'Missing CAN transmission counters'
+        return ''
+
     def run_sweep(self, bridge, commands, regions, settle, threshold, g, minimum, hours, repeat, baseline, quiet):
         started=time.monotonic()
         session=self.sweep['id']
         final='Done'
+        profile=self.sweep['background']=='profile'
+        controls_only=self.sweep['mode'].startswith('control-')
+        health_failed=False
         try:
-            self.stage('Stopping all built-in CAN transmissions')
-            bridge.lab_exchange('STOP',self.cancel)
+            initial=self.can_fields(bridge.lab_exchange('STATUS',self.cancel))
+            with self.lock: self.sweep['can_initial']=initial
+            if initial.get('FW')!='0.4.3': raise ValueError('Flash firmware v0.4.3 first.')
+            self.stage('Activating E90 reference profile' if profile else 'Stopping all built-in CAN transmissions')
+            bridge.lab_exchange('NORMAL' if profile else 'STOP',self.cancel)
+            if profile: bridge.lab_exchange('CLOCKOFF',self.cancel)
             status=bridge.lab_exchange('STATUS',self.cancel)
-            self.stage('Waiting for cluster to settle in quiet mode')
+            self.stage('Waiting for selected background to stabilise')
             if self.cancel.wait(max(.5,quiet)): raise ValueError('Cancelled.')
             check=bridge.lab_exchange('STATUS',self.cancel)
-            if not self.quiet_verified(status,check):
-                raise ValueError('Background CAN not quiet; check firmware and power.')
-            with self.lock: self.sweep['quiet_verified']=True
+            a,z=self.can_fields(status),self.can_fields(check)
+            with self.lock: self.sweep['can_preflight_before']=a; self.sweep['can_preflight_after']=z
+            if profile:
+                if z.get('BASE_TX')!='1' or z.get('IGN')!='1' or int(z.get('TX_OK','0'))<=int(a.get('TX_OK','0')):
+                    raise ValueError('E90 background not active; check firmware and power.')
+                with self.lock: self.sweep['profile_verified']=True
+            else:
+                if not self.quiet_verified(status,check):
+                    raise ValueError('Background CAN not quiet; check firmware and power.')
+                with self.lock: self.sweep['quiet_verified']=True
+            warning=self.can_trial_warning(a,z)
+            if warning:
+                with self.lock: self.sweep['can_warning']=warning
+                if not controls_only:
+                    health_failed=True
+                    raise ValueError('CAN preflight: '+warning+'; use CANRESET and verify wiring/profile.')
             for cmd in commands:
                 if self.cancel.is_set(): final='Cancelled';break
                 if time.monotonic()-started>=hours*3600: final='Time limit reached';break
@@ -402,12 +460,21 @@ class CameraLab:
                     final='Stopped: less than 512 MiB free disk space';break
                 with self.lock: self.sweep['current']=cmd
                 result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat,baseline if self.sweep['completed'] else max(baseline,2000))
+                warning=self.can_trial_warning(result.get('can_before',{}),result.get('can_after_cleanup',{}))
+                if warning:
+                    with self.lock: self.sweep['can_warning']=warning
+                    if not controls_only and not self.cancel.is_set(): health_failed=True
                 if result.get('state')!='Done':
                     with self.lock: self.sweep['failed_command']=cmd; self.sweep['failed_result']=result
                     final='Cancelled' if self.cancel.is_set() else 'Error: '+result.get('error','Unknown error')
                     break
                 with self.lock:
                     self.sweep['completed']+=1
+                    if cmd=='CALIBRATE':
+                        self.sweep['control_completed']+=1
+                        self.sweep['control_hits']+=int(bool(result.get('images_saved')))
+                        self.sweep['control_max_pct']=max(self.sweep['control_max_pct'],result.get('peak_changed_pct',0),result.get('exposure_changed_pct',0))
+                    else: self.sweep['raw_completed']+=1
                     if result.get('images_saved'):
                         self.sweep_hits.append(result)
                         self.sweep['hits']=len(self.sweep_hits)
@@ -417,6 +484,10 @@ class CameraLab:
                     self.sweep['hit_pct']=round(100*hits/n,2)
                     self.sweep['seconds_per_test']=round(self.sweep['elapsed_s']/n,2)
                     self.sweep['assessment']=('Very few visual responses: possible missing wake/keepalive, wrong payload/DLC, or threshold; not proof of sleep.' if n>=100 and hits/n<=.01 else 'Visual candidates only; no proof of accepted signals.')
+                if health_failed:
+                    final='Stopped: '+warning;break
+                if cmd=='CALIBRATE' and not controls_only and self.sweep['control_completed']==self.sweep['control_total'] and self.sweep['control_hits']:
+                    final='Stopped: control trials exceeded visual threshold; investigate background/LED before raw sweep';break
                 if result.get('cleanup_warning') or result.get('save_warning'):
                     final='Stopped: '+(result.get('cleanup_warning') or result.get('save_warning'));break
             else:
@@ -424,6 +495,15 @@ class CameraLab:
         except Exception as e:
             final='Cancelled' if self.cancel.is_set() else 'Error: '+str(e)
         finally:
+            if health_failed:
+                try:
+                    bridge.lab_exchange('STOP',threading.Event())
+                    with bridge.lock:
+                        bridge.settings.update(discovery_mode=True,manual_mode=True)
+                        bridge.save_settings()
+                    with self.lock: self.sweep['health_stop']='Background stopped; manual CANRESET required if errors persist.'
+                except Exception as e:
+                    with self.lock: self.sweep['health_stop']='STOP not confirmed: '+str(e)
             with bridge.lock:
                 bridge.lab_active=False
                 with self.lock:
@@ -559,8 +639,13 @@ class CameraLab:
             except Exception: cleanup.append('LED off verification')
             if cleanup: result['cleanup_warning']='Could not confirm: '+', '.join(cleanup)+'. Check Arduino manually.'
             result['can_before']=fields
+            result['trial_kind']='control' if cmd=='CALIBRATE' else 'test'
+            if session is not None: result['background']=self.sweep.get('background')
             if off_status is not None: result['can_at_led_off']=off_status
             if capture is not None: result['marker']=capture.diagnostics()
+            if session is not None:
+                warning=self.can_trial_warning(fields,result.get('can_after_cleanup',{}))
+                if warning: result['can_warning']=warning
             try: self.append_result(result)
             except OSError as e: result['save_warning']='Could not save result metadata: '+str(e)
             if session is None:
