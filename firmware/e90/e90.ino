@@ -8,6 +8,11 @@
 MCP_CAN CAN(9);
 
 const byte SLOT_COUNT = 16;
+const byte CAMERA_LED_PIN = 6;
+const byte CAMERA_LED_RETURN_PIN = 7;
+bool cameraLedOn = false;
+uint32_t cameraLedStarted = 0;
+uint32_t cameraLedDuration = 0;
 const uint16_t SPEED_CALIBRATION = 60;
 
 struct FrameSlot {
@@ -84,6 +89,24 @@ uint32_t rxCount = 0;
 char line[100];
 byte used = 0;
 bool overflow = false;
+
+// ========================================
+// CAMERA SYNC LED
+// ========================================
+
+void setCameraLed(bool on, uint32_t duration) {
+  cameraLedDuration = on ? duration : 0;
+  cameraLedStarted = millis();
+  cameraLedOn = on;
+  digitalWrite(CAMERA_LED_PIN, on ? HIGH : LOW);
+}
+
+void serviceCameraLed() {
+  if (cameraLedOn && cameraLedDuration &&
+      millis() - cameraLedStarted >= cameraLedDuration) {
+    setCameraLed(false, 0);
+  }
+}
 
 // ========================================
 // CAN CORE
@@ -579,7 +602,7 @@ void result(bool ok) {
 }
 
 void help() {
-  Serial.println(F("=== E90 SERIAL LAB v0.4.1 ==="));
+  Serial.println(F("=== E90 SERIAL LAB v0.4.2 ==="));
   Serial.println(F("HELP | STATUS | NORMAL | STOP"));
   Serial.println(F("IGN 0/1 | RPM 0..6000"));
   Serial.println(F("SPEED 0..260/OFF"));
@@ -599,6 +622,7 @@ void help() {
   Serial.println(F("TX ID BYTE..."));
   Serial.println(F("ADD ID PERIOD_MS BYTE..."));
   Serial.println(F("DEL ID | LIST | CLEAR | RX 0/1"));
+  Serial.println(F("CAMLED 0/1 | CAMLED PULSE 1..60000"));
 }
 
 void status() {
@@ -622,6 +646,7 @@ void status() {
   Serial.print(F(" TX_OK=")); Serial.print(txOK);
   Serial.print(F(" TX_FAIL=")); Serial.print(txFail);
   Serial.print(F(" RX=")); Serial.print(rxCount);
+  Serial.print(F(" CAMLED=")); Serial.print(cameraLedOn);
 
   if (ready) {
     Serial.print(F(" TEC="));
@@ -654,6 +679,7 @@ void listFrames() {
 }
 
 void stopAll() {
+  setCameraLed(false, 0);
   clearSlots();
 
   ign = false;
@@ -699,6 +725,21 @@ void command(char *s) {
 
   const char *cmd = argv[0];
   unsigned long v, id, period = 0;
+
+  // Independent of CAN readiness; useful for camera-only calibration.
+  if (!strcmp(cmd, "CAMLED")) {
+    if (argc == 2 && number(argv[1], 10, 1, v)) {
+      setCameraLed(v != 0, 0);
+      result(true);
+    } else if (argc == 3 && !strcmp(argv[1], "PULSE") &&
+               number(argv[2], 10, 60000, v) && v > 0) {
+      setCameraLed(true, v);
+      result(true);
+    } else {
+      result(false);
+    }
+    return;
+  }
 
   if (!strcmp(cmd, "HELP")) {
     help();
@@ -1185,6 +1226,11 @@ void serviceCAN() {
 // ========================================
 
 void setup() {
+  digitalWrite(CAMERA_LED_PIN, LOW);
+  digitalWrite(CAMERA_LED_RETURN_PIN, LOW);
+  pinMode(CAMERA_LED_RETURN_PIN, OUTPUT);
+  pinMode(CAMERA_LED_PIN, OUTPUT);
+  setCameraLed(false, 0);
   Serial.begin(115200);
   delay(2000);
 
@@ -1213,6 +1259,7 @@ void setup() {
 }
 
 void loop() {
+  serviceCameraLed();
   advanceClock();
   serviceCAN();
   serviceSerial();

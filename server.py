@@ -1,6 +1,7 @@
 """E90 Control — local HTTP/serial bridge, firmware v0.4."""
 import argparse, collections, datetime, json, os, pathlib, re, threading, time, webbrowser, hmac, sys
 import management as M
+from camera_lab import CameraLab
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from beamng import OutGauge, ABS_CC_ID
@@ -48,6 +49,7 @@ class Bridge:
         self.last_rx = 0
         self.running = True
         self.maintenance = False
+        self.lab_active = False
         self.beam = OutGauge()
         self.settings = load_settings()
         self.beam.rpm_mode=self.settings['rpm_mode']; self.beam.source_rpm_max=self.settings['source_rpm_max']
@@ -262,10 +264,40 @@ class Bridge:
         elif a=='TX': self.incoming('TX RESULT=0'); return
         self.incoming('OK (MOCK)')
 
+    def lab_exchange(self, cmd, cancelled):
+        # Only the lab owns the serial port while lab_active is set.
+        with self.lock:
+            if not self.lab_active or not self.port: raise ValueError('Arduino disconnected.')
+            if cancelled.is_set(): raise ValueError('Cancelled.')
+            self.log('TX',cmd)
+            self.port.write((cmd+'\n').encode('ascii'))
+        deadline=time.monotonic()+2.5
+        while time.monotonic()<deadline:
+            if cancelled.is_set(): raise ValueError('Cancelled.')
+            with self.lock:
+                if not self.port: raise ValueError('Arduino disconnected.')
+                self.buf.extend(self.port.read(min(self.port.in_waiting,4096) or 1))
+                reply=None
+                while b'\n' in self.buf:
+                    line,_,rest=self.buf.partition(b'\n'); self.buf=bytearray(rest)
+                    line=line.decode('ascii','replace').strip()
+                    self.incoming(line)
+                    if cmd=='STATUS':
+                        if line.startswith('READY='): reply=line
+                    elif line.startswith('ERR'): raise ValueError('Firmware: '+line)
+                    elif cmd.startswith('TX ') and line.startswith('TX RESULT='):
+                        if line!='TX RESULT=0': raise ValueError('CAN TX failed: '+line)
+                        reply=line
+                    elif not cmd.startswith('TX ') and line=='OK': reply=line
+                if len(self.buf)>8192: self.buf.clear()
+                if reply is not None: return reply
+            time.sleep(.005)
+        raise ValueError('No firmware acknowledgement for '+cmd)
+
     def worker(self):
         while self.running:
             with self.lock:
-                if self.connected() and not self.maintenance:
+                if self.connected() and not self.maintenance and not self.lab_active:
                     try:
                         now=time.monotonic()
                         if self.port:
@@ -312,6 +344,7 @@ class Bridge:
     mock_frames={}
 
 B=Bridge()
+LAB=CameraLab(CONFIG.parent / 'discovery')
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def respond(self, obj, code=200):
@@ -324,6 +357,16 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import urlparse,parse_qs
         u=urlparse(self.path)
         if u.path=='/api/maintenance': return self.respond(M.status())
+        if u.path=='/api/discovery/state': return self.respond(LAB.snapshot())
+        if u.path=='/api/discovery/preview' or u.path.startswith('/api/discovery/image/'):
+            try:
+                if u.path.endswith('/preview'): data,kind=LAB.jpeg(),'image/jpeg'
+                else:
+                    parts=u.path.split('/')
+                    if len(parts)!=6: raise ValueError('Invalid image.')
+                    data,kind=LAB.image(parts[4],parts[5]),'image/png'
+                self.send_response(200); self.send_header('Content-Type',kind); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data); return
+            except (ValueError,OSError,ImportError): return self.respond({'error':'Image unavailable'},404)
         if u.path=='/api/integrations/beamng':
             try: return self.respond(M.beamng_status())
             except (OSError, ValueError) as e: return self.respond({'error':str(e)},400)
@@ -334,9 +377,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path=='/api/ports':
             ports=[dict(id=p.device,name=p.description) for p in list_ports.comports()] if serial else []
             return self.respond({'ports':ports,'driver':serial is not None,'settings':B.settings.copy()})
-        name={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}.get(u.path)
+        name={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/discovery.js':'discovery.js'}.get(u.path)
         if not name: return self.respond({'error':'Not found'},404)
-        data=(ROOT/name).read_bytes(); self.send_response(200); self.send_header('Content-Type',{'index.html':'text/html','app.js':'application/javascript','style.css':'text/css'}[name]+'; charset=utf-8'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data)
+        data=(ROOT/name).read_bytes(); self.send_response(200); self.send_header('Content-Type',{'index.html':'text/html','app.js':'application/javascript','discovery.js':'application/javascript','style.css':'text/css'}[name]+'; charset=utf-8'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data)
     def do_POST(self):
         if not self.allowed() or (self.headers.get('Origin') and self.headers['Origin'] not in ('http://'+self.headers['Host'],)):
             return self.respond({'error':'Local only'},403)
@@ -344,6 +387,22 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=16000 or not self.headers.get('Content-Type','').startswith('application/json'): raise ValueError('JSON required.')
             j=json.loads(self.rfile.read(n)); path=self.path
+            if path.startswith('/api/discovery/'):
+                if self.headers.get('Origin') != 'http://'+self.headers['Host'] or not hmac.compare_digest(self.headers.get('X-Licznik-Token',''), M.TOKEN):
+                    return self.respond({'error':'Invalid local token or origin.'},403)
+                if path=='/api/discovery/connect': LAB.connect(j.get('url'))
+                elif path=='/api/discovery/disconnect': LAB.disconnect()
+                elif path=='/api/discovery/test': LAB.start(B,j)
+                elif path=='/api/discovery/cancel': LAB.cancel.set()
+                elif path=='/api/discovery/led':
+                    cmd=j.get('command')
+                    if cmd not in ('CAMLED 0','CAMLED 1','CAMLED PULSE 2000'): raise ValueError('Invalid LED command.')
+                    with B.lock:
+                        if B.maintenance or B.lab_active: raise ValueError('Server busy; cancel the Discovery test first.')
+                        if not B.port or B.mock: raise ValueError('Connect physical Arduino first.')
+                        B.enqueue([cmd],cancel=False)
+                else: return self.respond({'error':'Not found'},404)
+                return self.respond({'ok':True})
             if path.startswith('/api/maintenance/') or path=='/api/integrations/beamng/install':
                 if self.headers.get('Origin') != 'http://'+self.headers['Host'] or not hmac.compare_digest(self.headers.get('X-Licznik-Token',''), M.TOKEN):
                     return self.respond({'error':'Invalid maintenance token or origin.'},403)
@@ -355,6 +414,7 @@ class Handler(BaseHTTPRequestHandler):
                     if path in ('/api/maintenance/restart','/api/maintenance/update'):
                         if M.STATE is None: raise ValueError('Start via START.bat to enable web restart and update.')
                         with B.lock:
+                            if B.lab_active: return self.respond({'error':'Cancel the Discovery test first.'},409)
                             B.maintenance=True
                             self.server.exit_code=76 if path.endswith('/update') else 75
                         try: return self.respond({'ok':True,'instance':M.INSTANCE},202)
@@ -363,6 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally: M.LOCK.release()
             with B.lock:
                 if B.maintenance: return self.respond({'error':'Server is restarting.'},409)
+                if B.lab_active: return self.respond({'error':'Discovery test running. Cancel it in Discovery Lab first.'},409)
                 if path=='/api/connect': B.connect_and_start(j['port'],j.get('udp_port'),j.get('rpm_max'))
                 elif path=='/api/disconnect': B.disconnect()
                 elif path=='/api/commands': B.enqueue(j['commands'])
@@ -386,6 +447,7 @@ def main():
     try: http.serve_forever()
     except KeyboardInterrupt: pass
     finally:
+        LAB.cancel.set()
         if B.maintenance: B.maintenance_disconnect()
         else: B.running=False; B.disconnect()
         http.server_close()
