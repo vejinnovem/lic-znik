@@ -186,6 +186,7 @@ class Bridge:
             if self.maintenance or self.lab_active: raise ValueError('Discovery test or maintenance running.')
             self.beam.stop(); self.demo=None; self.queue.clear()
             self.beam.warning_ids.clear(); self.beam.abs_active=False
+            self.status.pop('BASE_TX',None)
             self.settings['discovery_mode']=True
             self.save_settings()
             if self.connected() and queue_stop: self.queue.extend(['STOP','STATUS','LIST'])
