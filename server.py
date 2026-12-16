@@ -394,6 +394,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=='/api/discovery/disconnect': LAB.disconnect()
                 elif path=='/api/discovery/test': LAB.start(B,j)
                 elif path=='/api/discovery/cancel': LAB.cancel.set()
+                elif path=='/api/discovery/led':
+                    cmd=j.get('command')
+                    if cmd not in ('CAMLED 0','CAMLED 1','CAMLED PULSE 2000'): raise ValueError('Invalid LED command.')
+                    with B.lock:
+                        if B.maintenance or B.lab_active: raise ValueError('Server busy; cancel the Discovery test first.')
+                        if not B.port or B.mock: raise ValueError('Connect physical Arduino first.')
+                        B.enqueue([cmd],cancel=False)
                 else: return self.respond({'error':'Not found'},404)
                 return self.respond({'ok':True})
             if path.startswith('/api/maintenance/') or path=='/api/integrations/beamng/install':
