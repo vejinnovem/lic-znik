@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 CONFIG = pathlib.Path(os.environ.get('LOCALAPPDATA') or pathlib.Path.home() / '.config') / 'E90Control' / 'settings.json'
 
 def load_settings():
-    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000}
+    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000,'discovery_mode':False}
     try:
         raw = json.loads(CONFIG.read_text(encoding='utf-8'))
         if not isinstance(raw, dict): return defaults
@@ -19,6 +19,7 @@ def load_settings():
         if type(raw.get('udp_port')) is int and 1024 <= raw['udp_port'] <= 65535: defaults['udp_port'] = raw['udp_port']
         if raw.get('rpm_max') in (4000, 6000): defaults['rpm_max'] = raw['rpm_max']
         if raw.get('profile') in PROFILES: defaults['profile']=raw['profile']
+        if raw.get('discovery_mode') is True: defaults['discovery_mode']=True
         if raw.get('rpm_mode') in ('direct','scaled'): defaults['rpm_mode']=raw['rpm_mode']
         if type(raw.get('source_rpm_max')) is int and 1000 <= raw['source_rpm_max'] <= 20000: defaults['source_rpm_max']=raw['source_rpm_max']
     except (OSError, ValueError, TypeError): pass
@@ -70,10 +71,13 @@ class Bridge:
             rpm_max = self.settings['rpm_max'] if rpm_max is None else int(rpm_max)
             if not 1024 <= udp_port <= 65535 or rpm_max not in (4000, 6000):
                 raise ValueError('Invalid UDP port or RPM limit.')
-            self.connect(name)
+            discovery=self.settings.get('discovery_mode',False)
+            self.connect(name,normal=not discovery,sync=not discovery)
+            if discovery: self.queue.clear(); self.queue.extend(['STOP','STATUS','LIST'])
             if not self.mock:
                 self.settings['com'] = name
                 self.save_settings()
+            if discovery: return
             try:
                 self.start_beam(udp_port, rpm_max)
             except Exception as e:
@@ -124,7 +128,7 @@ class Bridge:
     def maintenance_disconnect(self):
         with self.lock:
             self.running = False
-            cmds = self.beam.reset_commands()
+            cmds = ['STOP'] if self.settings.get('discovery_mode') else self.beam.reset_commands()
             cmds += [c for c in self.queue if re.fullmatch(r'CC [0-9]+ 0', c)]
             if self.port:
                 try:
@@ -177,10 +181,21 @@ class Bridge:
             if len(self.queue) + len(cleaned) > 160: raise ValueError('Queue is full.')
             self.queue.extend(cleaned)
 
+    def enter_discovery(self, queue_stop=True):
+        with self.lock:
+            if self.maintenance or self.lab_active: raise ValueError('Discovery test or maintenance running.')
+            self.beam.stop(); self.demo=None; self.queue.clear()
+            self.beam.warning_ids.clear(); self.beam.abs_active=False
+            self.settings['discovery_mode']=True
+            self.save_settings()
+            if self.connected() and queue_stop: self.queue.extend(['STOP','STATUS','LIST'])
+            self.log('SYS','Discovery mode: telemetry disabled, built-in CAN stopped.')
+
     def start_beam(self, port=4444, rpm_max=6000):
         with self.lock:
             if not self.connected(): raise ValueError('Connect Arduino first.')
             self.beam.start(port,rpm_max,True,True,True)
+            self.settings['discovery_mode']=False
             self.error = ''
             if not self.mock:
                 self.settings.update(udp_port=port, rpm_max=rpm_max)
@@ -285,10 +300,11 @@ class Bridge:
                     if cmd=='STATUS':
                         if line.startswith('READY='): reply=line
                     elif line.startswith('ERR'): raise ValueError('Firmware: '+line)
+                    elif cmd=='STOP' and line=='OK STOP': reply=line
                     elif cmd.startswith('TX ') and line.startswith('TX RESULT='):
                         if line!='TX RESULT=0': raise ValueError('CAN TX failed: '+line)
                         reply=line
-                    elif not cmd.startswith('TX ') and line=='OK': reply=line
+                    elif cmd!='STOP' and not cmd.startswith('TX ') and line=='OK': reply=line
                 if len(self.buf)>8192: self.buf.clear()
                 if reply is not None: return reply
             time.sleep(.005)
@@ -400,6 +416,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond({'error':'Invalid local token or origin.'},403)
                 if path=='/api/discovery/connect': LAB.connect(j.get('url'))
                 elif path=='/api/discovery/disconnect': LAB.disconnect()
+                elif path=='/api/discovery/quiet': B.enter_discovery()
                 elif path=='/api/discovery/test': LAB.start(B,j)
                 elif path=='/api/discovery/sweep': LAB.start_sweep(B,j)
                 elif path=='/api/discovery/cancel': LAB.cancel.set()
