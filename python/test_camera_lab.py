@@ -72,6 +72,16 @@ class CameraLabTests(unittest.TestCase):
         self.assertEqual(CameraLab.sweep_plan({'mode':'control-cold','controls':2}),['CALIBRATE']*2)
         with self.assertRaises(ValueError): CameraLab.sweep_plan({'mode':'control-cold','controls':0})
 
+    def test_control_advisory(self):
+        sweep=dict(mode='profile',minimum_pct=3.5,control_hits=1,control_max_pct=27.18,control_region_max={'temperature':27.18,'rpm':0.38},strict_controls=False)
+        warning,stop=CameraLab.control_assessment(sweep)
+        self.assertIn('temperature 27.18%',warning)
+        self.assertNotIn('rpm',warning)
+        self.assertFalse(stop)
+        self.assertTrue(CameraLab.control_assessment(dict(sweep,strict_controls=True))[1])
+        self.assertFalse(CameraLab.control_assessment(dict(sweep,mode='control-profile',strict_controls=True))[1])
+        self.assertEqual(CameraLab.control_assessment(dict(sweep,control_hits=0)),('',False))
+
     def test_can_health(self):
         good=dict(READY='1',FW='0.4.3',CANCTRL='08',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
         self.assertEqual(CameraLab.can_health(good),'')
