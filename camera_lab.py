@@ -107,10 +107,10 @@ class CameraLab:
             while True:
                 if self.cancel.is_set(): raise ValueError('Cancelled.')
                 if g!=self.generation or self.state!='Live': raise ValueError('Camera disconnected.')
-                if self.frame is not None and self.seq>seq and time.monotonic()-self.when<3:
-                    return self.seq,self.when,self.frame.copy()
                 left=deadline-time.monotonic()
                 if left<=0: raise ValueError('Camera/marker timeout.')
+                if self.frame is not None and self.seq>seq and time.monotonic()-self.when<3:
+                    return self.seq,self.when,self.frame.copy()
                 self.condition.wait(min(left,.15))
 
     @staticmethod
@@ -171,8 +171,6 @@ class CameraLab:
                 bridge.lab_active=True
                 self.busy=True
                 self.cancel.clear()
-                self.sweep=None
-                self.sweep_hits=[]
                 self.result={'state':'Running','stage':'Preparing'}
                 g=self.generation
         threading.Thread(target=self.run,args=(bridge,cmd,regions,settle,threshold,g),daemon=True).start()
