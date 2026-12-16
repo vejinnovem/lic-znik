@@ -141,7 +141,7 @@
     el('TxProgress').max=Math.max(1,sw.planned_raw_frames||0);el('TxProgress').value=attempted;
     el('TxCount').textContent=attempted+' / '+(sw.planned_raw_frames||0)+' · OK '+ok+' · failed '+failed;
     el('SweepProgress').max=Math.max(1,sw.total);el('SweepProgress').value=sw.completed;
-    el('ObservationCount').textContent=sw.completed+' / '+sw.total+(sw.rapid?' blocks / controls':' tests');
+    el('ObservationCount').textContent=sw.completed+' / '+sw.total+(sw.rapid?' blocks / controls':' tests')+(sw.saved_image_bytes==null?'':' · '+(sw.saved_image_bytes/1e6).toFixed(1)+' MB images');
     if(gallerySaved)return;
     const elapsed=sw.elapsed_s||0;
     const remaining=sw.state==='Running'&&sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
