@@ -64,6 +64,22 @@ class CameraLabTests(unittest.TestCase):
         for bad in ({'first':'700','last':'7FF','patterns':['00']},{'first':'100','last':'0FF','patterns':['00']},{'first':'000','last':'001','patterns':['GG']}):
             with self.assertRaises(ValueError): CameraLab.sweep_plan(bad)
 
+    def test_profile_modes(self):
+        plan={'first':'21A','last':'21B','patterns':['00']}
+        self.assertEqual(CameraLab.sweep_plan(dict(plan,mode='profile')),['TX 21B 00'])
+        self.assertEqual(CameraLab.sweep_plan(dict(plan,mode='cold')),['TX 21A 00','TX 21B 00'])
+        self.assertEqual(CameraLab.sweep_plan({'mode':'control-profile','controls':3}),['CALIBRATE']*3)
+        self.assertEqual(CameraLab.sweep_plan({'mode':'control-cold','controls':2}),['CALIBRATE']*2)
+        with self.assertRaises(ValueError): CameraLab.sweep_plan({'mode':'control-cold','controls':0})
+
+    def test_can_health(self):
+        good=dict(READY='1',FW='0.4.3',CANCTRL='08',CANSTAT='00',TEC='0',REC='0',EFLG='00',TX_FAIL='0')
+        self.assertEqual(CameraLab.can_health(good),'')
+        self.assertEqual(CameraLab.can_trial_warning(good,good),'')
+        for bad in (dict(good,CANCTRL='18'),dict(good,TEC='23'),dict(good,EFLG='20'),dict(good,CANSTAT='40'),dict(good,FW='0.4.2')):
+            self.assertTrue(CameraLab.can_health(bad))
+        self.assertTrue(CameraLab.can_trial_warning(good,dict(good,TX_FAIL='1')))
+
     def test_optical_timeout_with_fresh_frame(self):
         try: import numpy as np
         except ImportError: self.skipTest('Optional camera dependency not installed')

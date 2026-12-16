@@ -21,7 +21,7 @@ def discovery_path(value):
     return p
 
 def load_settings():
-    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000,'discovery_mode':False,'discovery_root':''}
+    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000,'discovery_mode':False,'manual_mode':False,'discovery_root':''}
     try:
         raw = json.loads(CONFIG.read_text(encoding='utf-8'))
         if not isinstance(raw, dict): return defaults
@@ -31,6 +31,7 @@ def load_settings():
         if raw.get('profile') in PROFILES: defaults['profile']=raw['profile']
         if isinstance(raw.get('discovery_root'),str): defaults['discovery_root']=raw['discovery_root']
         if raw.get('discovery_mode') is True: defaults['discovery_mode']=True
+        if raw.get('manual_mode') is True: defaults['manual_mode']=True
         if raw.get('rpm_mode') in ('direct','scaled'): defaults['rpm_mode']=raw['rpm_mode']
         if type(raw.get('source_rpm_max')) is int and 1000 <= raw['source_rpm_max'] <= 20000: defaults['source_rpm_max']=raw['source_rpm_max']
     except (OSError, ValueError, TypeError): pass
@@ -89,7 +90,7 @@ class Bridge:
             if not self.mock:
                 self.settings['com'] = name
                 self.save_settings()
-            if discovery: return
+            if discovery or self.settings.get('manual_mode'): return
             try:
                 self.start_beam(udp_port, rpm_max)
             except Exception as e:
@@ -190,25 +191,32 @@ class Bridge:
                 self.queue.clear()
             elif cancel and self.demo:
                 self.cancel_demo()
+            if cancel and any(c in ('NORMAL','STOP','CANRESET') for c in cleaned):
+                self.queue.clear()
+                self.demo=None
+                # Explicit mode changes survive reconnect; they never start BeamNG.
+                last=next(c for c in reversed(cleaned) if c in ('NORMAL','STOP','CANRESET'))
+                self.settings.update(discovery_mode=last!='NORMAL',manual_mode=True)
+                if not self.mock: self.save_settings()
             if len(self.queue) + len(cleaned) > 160: raise ValueError('Queue is full.')
             self.queue.extend(cleaned)
 
-    def enter_discovery(self, queue_stop=True):
+    def enter_discovery(self, queue_stop=True, profile=False):
         with self.lock:
             if self.maintenance or self.lab_active: raise ValueError('Discovery test or maintenance running.')
             self.beam.stop(); self.demo=None; self.queue.clear()
             self.beam.warning_ids.clear(); self.beam.abs_active=False
             self.status.pop('BASE_TX',None)
-            self.settings['discovery_mode']=True
+            self.settings.update(discovery_mode=not profile,manual_mode=True)
             self.save_settings()
-            if self.connected() and queue_stop: self.queue.extend(['STOP','STATUS','LIST'])
-            self.log('SYS','Discovery mode: telemetry disabled, built-in CAN stopped.')
+            if self.connected() and queue_stop: self.queue.extend(['NORMAL' if profile else 'STOP','STATUS','LIST'])
+            self.log('SYS','Discovery: telemetry disabled; '+('E90 reference profile' if profile else 'quiet CAN'))
 
     def start_beam(self, port=4444, rpm_max=6000):
         with self.lock:
             if not self.connected(): raise ValueError('Connect Arduino first.')
             self.beam.start(port,rpm_max,True,True,True)
-            self.settings['discovery_mode']=False
+            self.settings.update(discovery_mode=False,manual_mode=False)
             self.error = ''
             if not self.mock:
                 self.settings.update(udp_port=port, rpm_max=rpm_max)
@@ -313,11 +321,11 @@ class Bridge:
                     if cmd=='STATUS':
                         if line.startswith('READY='): reply=line
                     elif line.startswith('ERR'): raise ValueError('Firmware: '+line)
-                    elif cmd=='STOP' and line=='OK STOP': reply=line
+                    elif cmd in ('STOP','NORMAL','CANRESET') and line=='OK '+cmd: reply=line
                     elif cmd.startswith('TX ') and line.startswith('TX RESULT='):
                         if line!='TX RESULT=0': raise ValueError('CAN TX failed: '+line)
                         reply=line
-                    elif cmd!='STOP' and not cmd.startswith('TX ') and line=='OK': reply=line
+                    elif cmd not in ('STOP','NORMAL','CANRESET') and not cmd.startswith('TX ') and line=='OK': reply=line
                 if len(self.buf)>8192: self.buf.clear()
                 if reply is not None: return reply
             time.sleep(.005)
@@ -451,6 +459,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path=='/api/discovery/connect': LAB.connect(j.get('url'))
                 elif path=='/api/discovery/disconnect': LAB.disconnect()
                 elif path=='/api/discovery/quiet': B.enter_discovery()
+                elif path=='/api/discovery/reference': B.enter_discovery(profile=True)
                 elif path=='/api/discovery/test': LAB.start(B,j)
                 elif path=='/api/discovery/sweep': LAB.start_sweep(B,j)
                 elif path=='/api/discovery/cancel': LAB.cancel.set()
