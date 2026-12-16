@@ -9,7 +9,7 @@
     }
   } catch {}
   const name=()=>el('Region').value==='custom'?el('Custom').value.trim():el('Region').value;
-  function showError(e){el('Progress').textContent=e.message||String(e);}
+  function showError(e){el('Progress').textContent=e.message||String(e);notice(e.message||String(e),true);}
   async function request(path,body) {
     const t=await fetch('/api/maintenance',{cache:'no-store'}).then(r=>r.json());
     const r=await fetch('/api/discovery/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Licznik-Token':t.token},body:JSON.stringify(body||{})});
@@ -55,9 +55,14 @@
     await request('connect',{url:el('Url').value.trim()});el('Url').value='';picture=null;lastSeq=-1;redraw();el('Progress').textContent='Connecting camera…';
   });
   el('Disconnect').onclick=()=>perform(async()=>{await request('disconnect');picture=null;lastSeq=-1;redraw();});
-  async function led(cmd){if(working)throw Error('Test running.');if(!el('Bench').checked)throw Error('Confirm isolated bench cluster.');
-    if(!state.connected||state.mock||state.beam?.enabled||state.demo)throw Error('Connect real Arduino; stop telemetry and demo first.');
-    await api('commands',{commands:[cmd]});el('Progress').textContent='Queued: '+cmd+' (check Serial monitor and image).';}
+  async function led(cmd){
+    if(working)throw Error('Test running. Cancel it first.');
+    el('LedStatus').textContent='Sending '+cmd+'…';
+    try {
+      await request('led',{command:cmd});
+      el('LedStatus').textContent='Queued: '+cmd+' — see Serial monitor for firmware reply.';
+    } catch(e) {el('LedStatus').textContent=e.message;throw e;}
+  }
   el('LedOn').onclick=()=>perform(()=>led('CAMLED 1'));
   el('LedOff').onclick=()=>perform(()=>led('CAMLED 0'));
   el('LedPulse').onclick=()=>perform(()=>led('CAMLED PULSE 2000'));
