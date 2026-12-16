@@ -1,5 +1,5 @@
 """Bench-only camera acquisition and optical marker test for lic-znik."""
-import json, os, pathlib, re, threading, time, uuid
+import json, os, pathlib, re, shutil, threading, time, uuid
 from urllib.parse import urlsplit
 
 class CameraLab:
@@ -235,6 +235,9 @@ class CameraLab:
             for cmd in commands:
                 if self.cancel.is_set(): final='Cancelled';break
                 if time.monotonic()-started>=hours*3600: final='Time limit reached';break
+                self.root.mkdir(parents=True,exist_ok=True)
+                if shutil.disk_usage(self.root).free<512*1024*1024:
+                    final='Stopped: less than 512 MiB free disk space';break
                 with self.lock: self.sweep['current']=cmd
                 result=self.run(bridge,cmd,regions,settle,threshold,g,session,minimum,repeat)
                 if result.get('state')!='Done':
@@ -385,7 +388,7 @@ class CameraLab:
                         self.busy=False
         return result
 
-    def history(self, limit=200):
+    def history(self, limit=200, offset=0):
         if not self.root.is_dir(): return []
         rows=[]
         for folder in sorted(self.root.iterdir(),key=lambda p:p.name,reverse=True):
@@ -393,6 +396,9 @@ class CameraLab:
             try:
                 result=json.loads((folder/'result.json').read_text(encoding='utf-8'))
                 if not isinstance(result,dict) or result.get('id')!=folder.name or result.get('state')!='Done' or result.get('images_saved') is False: continue
+                if offset:
+                    offset-=1
+                    continue
                 rows.append(result)
             except (OSError,ValueError): continue
             if len(rows)>=limit: break
