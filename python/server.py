@@ -430,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     parts=u.path.split('/')
                     if len(parts)!=6: raise ValueError('Invalid image.')
-                    data,kind=LAB.image(parts[4],parts[5]),'image/png'
+                    data,kind=LAB.image(parts[4],parts[5]),'image/jpeg' if parts[5].startswith('event-') else 'image/png'
                 self.send_response(200); self.send_header('Content-Type',kind); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data); return
             except (ValueError,OSError,ImportError): return self.respond({'error':'Image unavailable'},404)
         if u.path=='/api/integrations/beamng':

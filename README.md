@@ -1,4 +1,4 @@
-# lic-znik v0.17.3
+# lic-znik v0.17.4
 
 Use physical automotive instrument clusters with driving simulators. First supported profile: BMW E90 diesel UK (mph), Arduino Leonardo + Seeed CAN-BUS Shield V2 (MCP2515, 16 MHz, CS D9, 100 kb/s). First game integration: BeamNG.drive (OutGauge + optional Lua extension). For simulator setups only; do not connect this project to an operational vehicle.
 
@@ -117,3 +117,9 @@ Control trials still run before experimental sweeps. Changes above the configure
 ## Rapid Discovery (v0.17.3)
 
 Enable Rapid Discovery for profile or cold sweeps. The existing filtered ID/payload plan is split into sequential blocks of 2–32 frames (default 16); send once per frame with a 25–100 ms host-scheduled gap after its reply (default 50 ms). One LED window and one baseline per block capture the peak and cumulative change. The normal settling interval follows the block. The summary distinguishes block candidates and attempted/OK frame counts; each journal record contains the full planned block, actual TX timeline, and attempted range. Use normal precise sweep to verify a candidate range. Timestamp correlation is approximate, not proof of the triggering frame. On TX error stop the block, attempt to finish optical capture, then stop the sweep; existing CAN health and camera guards remain. No automatic wake-up, retry, or firmware changes. Hardware validation required.
+
+## Pulse Discovery and bounded TX tolerance (v0.17.4)
+
+Pulse Discovery enables rapid blocks with an initial optical marker followed by one LED pulse per numbered TX. The host serial worker never waits for the camera between frames. The camera reader independently scores all decoded frames, logs observed LED edges and frame-to-frame changes, and retains up to eight JPEG change-event images per block in addition to the peak/heatmap. Only the end of the block waits for the delayed stream to drain. Alignment is approximate; missing LED pulses and changing RTSP delay can invalidate individual frame attribution, so use the entire attempted range for verification. The physical LED pulse is held for at least 120 ms with a configurable dark gap. This is host-driven, not autonomous Arduino firmware.
+
+For cold rapid/pulse sweeps, a single TX failure is recorded and skipped without retransmission. An isolated error is tolerated only if the controller remains in normal mode, TEC < 96, REC = 0 and no EFLG bus-error bits are set. Eight consecutive failed TX replies, unexplained counter changes, serial/camera/storage failures and critical controller states stop the sweep. No reset between attempted frames; one CANRESET at cold preflight can clear a stale noncritical TEC and is logged. Profile and precise sweeps retain stricter rules. A failed transfer does not prove that the payload was rejected by the cluster. Firmware v0.4.3 remains unchanged. Test timing on an isolated bench before long runs.
