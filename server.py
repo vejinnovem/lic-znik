@@ -1,0 +1,351 @@
+"""E90 Control — local HTTP/serial bridge, firmware v0.4."""
+import argparse, collections, datetime, json, os, pathlib, re, threading, time, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from beamng import OutGauge, ABS_CC_ID
+from profiles import DEFAULT_PROFILE, PROFILES
+
+ROOT = pathlib.Path(__file__).resolve().parent
+CONFIG = pathlib.Path(os.environ.get('LOCALAPPDATA') or pathlib.Path.home() / '.config') / 'E90Control' / 'settings.json'
+
+def load_settings():
+    defaults = {'com': '', 'udp_port': 4444, 'rpm_max': 6000, 'profile': DEFAULT_PROFILE, 'rpm_mode':'direct', 'source_rpm_max':8000}
+    try:
+        raw = json.loads(CONFIG.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict): return defaults
+        if isinstance(raw.get('com'), str) and raw['com'] != 'MOCK': defaults['com'] = raw['com']
+        if type(raw.get('udp_port')) is int and 1024 <= raw['udp_port'] <= 65535: defaults['udp_port'] = raw['udp_port']
+        if raw.get('rpm_max') in (4000, 6000): defaults['rpm_max'] = raw['rpm_max']
+        if raw.get('profile') in PROFILES: defaults['profile']=raw['profile']
+        if raw.get('rpm_mode') in ('direct','scaled'): defaults['rpm_mode']=raw['rpm_mode']
+        if type(raw.get('source_rpm_max')) is int and 1000 <= raw['source_rpm_max'] <= 20000: defaults['source_rpm_max']=raw['source_rpm_max']
+    except (OSError, ValueError, TypeError): pass
+    return defaults
+
+try:
+    import serial
+    from serial.tools import list_ports
+except ImportError:
+    serial = None
+
+class Bridge:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.port = None
+        self.name = ''
+        self.mock = False
+        self.queue = collections.deque()
+        self.logs = collections.deque(maxlen=1500)
+        self.seq = 0
+        self.status = {}
+        self.frames = {}
+        self.error = ''
+        self.buf = bytearray()
+        self.next_send = 0
+        self.next_poll = 0
+        self.demo = None
+        self.last_rx = 0
+        self.running = True
+        self.beam = OutGauge()
+        self.settings = load_settings()
+        self.beam.rpm_mode=self.settings['rpm_mode']; self.beam.source_rpm_max=self.settings['source_rpm_max']
+        threading.Thread(target=self.worker, daemon=True).start()
+
+    def save_settings(self):
+        try:
+            CONFIG.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CONFIG.with_suffix('.tmp')
+            tmp.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding='utf-8')
+            tmp.replace(CONFIG)
+        except OSError as e:
+            self.log('ERR', 'Nie zapisano ustawień: ' + str(e))
+
+    def connect_and_start(self, name, udp_port=None, rpm_max=None):
+        with self.lock:
+            udp_port = self.settings['udp_port'] if udp_port is None else int(udp_port)
+            rpm_max = self.settings['rpm_max'] if rpm_max is None else int(rpm_max)
+            if not 1024 <= udp_port <= 65535 or rpm_max not in (4000, 6000):
+                raise ValueError('Nieprawidłowy port UDP lub limit RPM.')
+            self.connect(name)
+            if not self.mock:
+                self.settings['com'] = name
+                self.save_settings()
+            try:
+                self.start_beam(udp_port, rpm_max)
+            except Exception as e:
+                self.error = 'COM połączony, integracja nie wystartowała: ' + str(e)
+                self.log('ERR', self.error)
+
+    def set_rpm_mode(self, mode, source_max):
+        if mode not in ('direct','scaled') or type(source_max) is not int or not 1000 <= source_max <= 20000:
+            raise ValueError('Nieprawidłowy tryb lub zakres RPM (1000–20000).')
+        with self.lock:
+            self.settings.update(rpm_mode=mode, source_rpm_max=source_max)
+            self.beam.rpm_mode=mode; self.beam.source_rpm_max=source_max
+            self.beam.last_sent.pop('RPM',None)
+            self.save_settings()
+
+    def auto_start(self):
+        with self.lock:
+            if not self.settings['com'] or self.connected(): return
+            try:
+                self.connect_and_start(self.settings['com'])
+            except Exception as e:
+                self.error = 'Autopołączenie ' + self.settings['com'] + ': ' + str(e)
+                self.log('ERR', self.error)
+
+    def log(self, kind, message):
+        self.seq += 1
+        self.logs.append(dict(id=self.seq, time=datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3], kind=kind, text=message))
+
+    def connected(self):
+        return self.mock or self.port is not None
+
+    def disconnect(self):
+        with self.lock:
+            abs_pending = ABS_CC_ID in self.beam.warning_ids or f'CC {ABS_CC_ID} 0' in self.queue
+            if abs_pending and self.port:
+                try: self.port.write(f'CC {ABS_CC_ID} 0\n'.encode('ascii')); self.port.flush()
+                except Exception: pass
+            self.beam.warning_ids.discard(ABS_CC_ID)
+            self.beam.abs_active = False
+            self.beam.stop(); self.queue.clear(); self.demo = None
+            if self.port:
+                try: self.port.close()
+                except Exception: pass
+            self.port = None; self.mock = False; self.name = ''
+            self.status.clear(); self.frames.clear(); self.buf.clear(); self.last_rx = 0
+            self.log('SYS', 'Rozłączono. Arduino może nadal nadawać ostatni stan.')
+
+    def connect(self, name, normal=True, sync=True):
+        with self.lock:
+            if self.connected(): raise ValueError('Najpierw rozłącz obecny port.')
+            self.error = ''; self.status.clear(); self.frames.clear(); self.buf.clear()
+            self.last_rx = 0
+            self.mock_frames = {}
+            if name == 'MOCK':
+                self.mock = True
+                self.status = dict(READY='1', IGN='1', BASE_TX='1', RPM='0', SPEED='0', FUEL='50.0', CONS='0.0', LIGHTS='00', TEC='0', REC='0')
+            else:
+                if serial is None: raise ValueError('Brak pyserial. Uruchom START.bat.')
+                if name not in {p.device for p in list_ports.comports()}: raise ValueError('Port nie jest dostępny. Odśwież listę.')
+                self.port = serial.Serial(name, 115200, timeout=0, write_timeout=0.5)
+            self.name = name
+            self.next_send = time.monotonic() + (0.05 if self.mock else 2.4)
+            self.next_poll = self.next_send + 1
+            self.log('SYS', 'Połączono: ' + name + ' (115200, 8N1)')
+            cmds = ['NORMAL'] if normal else []
+            if sync: cmds += self.clock_commands()
+            self.enqueue(cmds + ['STATUS', 'LIST'], cancel=False)
+
+    @staticmethod
+    def clock_commands():
+        now = datetime.datetime.now()
+        return ['DATE ' + now.strftime('%Y-%m-%d'), 'TIME ' + now.strftime('%H:%M:%S')]
+
+    def enqueue(self, cmds, cancel=True):
+        with self.lock:
+            if not self.connected(): raise ValueError('Brak połączenia z Arduino.')
+            if not isinstance(cmds, list) or not 1 <= len(cmds) <= 64: raise ValueError('Podaj 1–64 polecenia.')
+            cleaned = []
+            for cmd in cmds:
+                if not isinstance(cmd, str) or not re.fullmatch(r'[ -~]{1,95}', cmd.strip()): raise ValueError('Nieprawidłowe polecenie (ASCII, maks. 95 znaków).')
+                cleaned.append(cmd.strip().upper())
+            if cancel and self.beam.sock:
+                self.stop_beam()
+            if cancel and 'STOP' in cleaned:
+                self.demo = None
+                self.queue.clear()
+            elif cancel and self.demo:
+                self.cancel_demo()
+            if len(self.queue) + len(cleaned) > 160: raise ValueError('Kolejka pełna.')
+            self.queue.extend(cleaned)
+
+    def start_beam(self, port=4444, rpm_max=6000):
+        with self.lock:
+            if not self.connected(): raise ValueError('Najpierw połącz Arduino.')
+            self.beam.start(port,rpm_max,True,True,True)
+            self.error = ''
+            if not self.mock:
+                self.settings.update(udp_port=port, rpm_max=rpm_max)
+                self.save_settings()
+            self.demo=None; self.queue.clear()
+            self.queue.extend(['NORMAL','RPM 0','ENGINE 0','SPEED 0']+self.clock_commands()+['LIST'])
+            self.log('SYS',f'BeamNG: oczekiwanie na UDP 127.0.0.1:{port}; RPM max {rpm_max}')
+    def stop_beam(self):
+        with self.lock:
+            if self.beam.sock:
+                cmds=self.beam.reset_commands(); self.beam.stop(); self.queue.clear()
+                if self.connected(): self.queue.extend(cmds+['LIST'])
+                self.log('SYS','BeamNG zatrzymane; tryb ręczny.')
+
+    def cancel_demo(self):
+        if self.demo:
+            self.demo = None
+            self.queue.clear()
+            self.queue.extend(['SPEED 0','RPM 800','CONSUMPTION 0','IND OFF','LIGHTS 00','HANDBRAKE 0','FUEL 50'])
+            self.log('SYS', 'DEMO zatrzymane; powrót do postoju.')
+
+    def start_demo(self):
+        with self.lock:
+            if not self.connected(): raise ValueError('Brak połączenia.')
+            if self.demo: raise ValueError('DEMO już trwa.')
+            if self.beam.sock: raise ValueError('Najpierw zatrzymaj BeamNG.')
+            self.queue.clear()
+            stages = [(0,['NORMAL','FUEL 50']), (2,['BACKLIGHT 1','IND LEFT','RPM 1500','SPEED 30','CONSUMPTION 8']), (6,['IND RIGHT','RPM 2300','SPEED 80','CONSUMPTION 12','HIGHBEAM 1']), (10,['IND OFF','RPM 3200','SPEED 120','CONSUMPTION 18','FOGFRONT 1']), (14,['RPM 1800','SPEED 60','CONSUMPTION 5','HIGHBEAM 0','FOGFRONT 0','IND HAZARD']), (18,['SPEED 0','RPM 800','CONSUMPTION 0','IND OFF','HANDBRAKE 1']), (22,['HANDBRAKE 0','LIGHTS 00','STATUS','LIST'])]
+            self.demo = dict(start=time.monotonic(), stages=collections.deque(stages))
+            self.log('SYS','DEMO: 22 sekundy; przebieg fizycznego licznika wzrośnie.')
+
+    def incoming(self, line):
+        if not line: return
+        self.last_rx = time.monotonic()
+        if line.startswith('READY='):
+            self.status.update(re.findall(r'(\w+)=([^ ]+)',line))
+            # Keep repetitive background status out of the terminal.
+            return
+        if line.startswith('ADD '):
+            p = line.split()
+            if len(p)>=4:
+                try:
+                    fid = int(p[1],16); data = ' '.join(p[3:]); key = f'{fid:03X}' + (':'+' '.join(p[4:6]) if fid==0x592 else '')
+                    self.frames[key] = dict(id=f'{fid:03X}', period=int(p[2]), data=data)
+                except ValueError: pass
+        self.log('CAN' if line.startswith('RX ') else ('ERR' if line.startswith('ERR') else 'RX'),line)
+
+    def simulate(self, cmd):
+        p=cmd.split(); a=p[0]; s=self.status
+        if a=='STATUS': self.incoming(' '.join(f'{k}={v}' for k,v in s.items())); return
+        if a=='LIST':
+            for f in list(self.mock_frames.values()): self.incoming(f)
+            return
+        if a=='NORMAL':
+            s.update(READY='1',IGN='1',BASE_TX='1',RPM='800',SPEED='0',SPEED_TX='1',FUEL='50.0',FUEL_TX='1',CONS='0.0',LIGHTS='00',ABS='1',SRS='1',EPS='1',ENGINE_TX='1',RUNNING='1',GEAR_TX='0')
+            self.mock_frames={i: f'ADD {i} {t} {d}' for i,t,d in [('1F6',100,'80 F0 00 00 00 00 00 00'),('21A',100,'00 00 F7'),('34F',100,'FD FF'),('0C4',200,'83 00 00 00 00 FF F1 00'),('12F',100,'3F 00 00 00 00 40 01 00'),('381',1000,'35 F0 FF 00 00 00 00 00')]}
+        elif a in ('RPM','SPEED','FUEL','IGN','ABS','SRS','EPS') and len(p)==2:
+            s[a]=p[1] if p[1]!='OFF' else '0'
+            if a in ('SPEED','FUEL'): s[a+'_TX']='0' if p[1]=='OFF' else '1'
+            if a=='IGN':
+                s['BASE_TX']='1'
+                if p[1]=='0': s.update(RPM='0',SPEED='0',RUNNING='0')
+        elif a=='CONSUMPTION' and len(p)==2: s['CONS']=p[1]
+        elif a=='ENGINE' and len(p)==2: s['ENGINE_TX']='0' if p[1]=='OFF' else '1'; s['RUNNING']='1' if p[1]=='1' else '0'
+        elif a=='LIGHTS' and len(p)==2:
+            s['LIGHTS']=p[1]; self.mock_frames['21A']='ADD 21A 100 '+p[1]+' 00 F7'
+        elif a in ('BACKLIGHT','HIGHBEAM','FOGFRONT','FOGREAR') and len(p)==2:
+            b={'BACKLIGHT':4,'HIGHBEAM':2,'FOGFRONT':32,'FOGREAR':64}[a]; v=int(s.get('LIGHTS','00'),16); s['LIGHTS']=f'{(v|b if p[1]=="1" else v&~b):02X}'; self.mock_frames['21A']='ADD 21A 100 '+s['LIGHTS']+' 00 F7'
+        elif a=='IND' and len(p)==2:
+            v={'OFF':'80','LEFT':'91','RIGHT':'A1','HAZARD':'B1'}[p[1]]; self.mock_frames['1F6']='ADD 1F6 100 '+v+' F0 00 00 00 00 00 00'
+        elif a=='HANDBRAKE' and len(p)==2:
+            self.mock_frames['34F']='ADD 34F 100 '+('FE' if p[1]=='1' else 'FD')+' FF'
+        elif a=='ADD' and len(p)>=4:
+            fid=f'{int(p[1],16):03X}'; key=fid+(':'+' '.join(p[4:6]) if fid=='592' else ''); self.mock_frames[key]='ADD '+fid+' '+' '.join(p[2:])
+        elif a=='DEL' and len(p)==2:
+            fid=f'{int(p[1],16):03X}'; self.mock_frames={k:v for k,v in self.mock_frames.items() if k.split(':')[0]!=fid}
+        elif a in ('CLEAR','STOP'):
+            self.mock_frames.clear()
+            if a=='STOP': s.update(IGN='0',BASE_TX='0',RPM='0',SPEED='0',CONS='0',ENGINE_TX='0',RUNNING='0',EPS='0',ABS='0',SRS='0',SPEED_TX='0',FUEL_TX='0',GEAR_TX='0')
+        elif a=='TIME': s['CLOCK_TX']='1'
+        elif a=='TX': self.incoming('TX RESULT=0'); return
+        self.incoming('OK (MOCK)')
+
+    def worker(self):
+        while self.running:
+            with self.lock:
+                if self.connected():
+                    try:
+                        now=time.monotonic()
+                        if self.port:
+                            data=self.port.read(min(self.port.in_waiting,4096) or 1)
+                            if data:
+                                self.buf.extend(data)
+                                while b'\n' in self.buf:
+                                    line, _, rest=self.buf.partition(b'\n'); self.buf=bytearray(rest)
+                                    self.incoming(line.decode('ascii','replace').strip())
+                                if len(self.buf)>8192: self.buf.clear()
+                        if self.demo:
+                            stages=self.demo['stages']
+                            if stages and now-self.demo['start']>=stages[0][0]: self.queue.extend(stages.popleft()[1]+['LIST'])
+                            if not stages and not self.queue: self.demo=None; self.log('SYS','DEMO zakończone.')
+                        if self.beam.sock:
+                            self.beam.drain(now)
+                        if now>=self.next_poll and not self.queue:
+                            self.queue.append('STATUS'); self.next_poll=now+1.0
+                            if self.beam.sock: self.queue.append('LIST')
+                        if self.beam.sock and not self.queue and now>=self.next_send:
+                            cmds=self.beam.commands(now)
+                            if cmds:
+                                # Only newest state; write one batch, never queue old telemetry.
+                                if self.mock:
+                                    for cmd in cmds: self.simulate(cmd)
+                                else: self.port.write(('\n'.join(cmds)+'\n').encode('ascii'))
+                                for cmd in cmds:
+                                    if cmd.startswith('CC '): self.log('TX',cmd)
+                                self.next_send=now+.005
+                        if self.queue and now>=self.next_send:
+                            cmd=self.queue.popleft(); self.next_send=now+(0.005 if self.beam.sock else 0.065)
+                            if cmd=='LIST': self.frames.clear()
+                            if cmd!='STATUS' and not (self.beam.sock and cmd.split()[0] in ('SPEED','RPM','FUEL','COOLANT','OILTEMP')): self.log('TX',cmd)
+                            if self.mock: self.simulate(cmd)
+                            else: self.port.write((cmd+'\n').encode('ascii'))
+                    except Exception as e:
+                        self.error=str(e); self.log('ERR',str(e)); self.disconnect()
+            time.sleep(.005)
+
+    def snapshot(self, after):
+        with self.lock:
+            return dict(connected=self.connected(), port=self.name, mock=self.mock, error=self.error, settings=self.settings.copy(), status=self.status.copy(), frames=list(self.frames.values()), demo=bool(self.demo), beam=self.beam.snapshot(), queue=len(self.queue), last_rx_age=round(time.monotonic()-self.last_rx,1) if self.last_rx else None, logs=[x for x in self.logs if x['id']>after], seq=self.seq)
+
+    mock_frames={}
+
+B=Bridge()
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def respond(self, obj, code=200):
+        data=json.dumps(obj,ensure_ascii=False).encode(); self.send_response(code); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data)
+    def allowed(self):
+        host=self.headers.get('Host','').split(':')[0]
+        return host in ('localhost','127.0.0.1')
+    def do_GET(self):
+        if not self.allowed(): return self.respond({'error':'Local only'},403)
+        from urllib.parse import urlparse,parse_qs
+        u=urlparse(self.path)
+        if u.path=='/api/state':
+            try: after=int(parse_qs(u.query).get('after',['0'])[0])
+            except ValueError: after=0
+            return self.respond(B.snapshot(after))
+        if u.path=='/api/ports':
+            ports=[dict(id=p.device,name=p.description) for p in list_ports.comports()] if serial else []
+            return self.respond({'ports':ports,'driver':serial is not None,'settings':B.settings.copy()})
+        name={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}.get(u.path)
+        if not name: return self.respond({'error':'Not found'},404)
+        data=(ROOT/name).read_bytes(); self.send_response(200); self.send_header('Content-Type',{'index.html':'text/html','app.js':'application/javascript','style.css':'text/css'}[name]+'; charset=utf-8'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data)
+    def do_POST(self):
+        if not self.allowed() or (self.headers.get('Origin') and self.headers['Origin'] not in ('http://'+self.headers['Host'],)):
+            return self.respond({'error':'Local only'},403)
+        try:
+            n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=16000 or not self.headers.get('Content-Type','').startswith('application/json'): raise ValueError('Wymagany JSON.')
+            j=json.loads(self.rfile.read(n)); path=self.path
+            if path=='/api/connect': B.connect_and_start(j['port'],j.get('udp_port'),j.get('rpm_max'))
+            elif path=='/api/disconnect': B.disconnect()
+            elif path=='/api/commands': B.enqueue(j['commands'])
+            elif path=='/api/sync': B.enqueue(B.clock_commands(),cancel=False)
+            elif path=='/api/beam/start': B.start_beam(int(j.get('port',B.settings['udp_port'])),int(j.get('rpm_max',B.settings['rpm_max'])))
+            elif path=='/api/beam/stop': B.stop_beam()
+            elif path=='/api/rpm-mode': B.set_rpm_mode(j['mode'],j['source_max'])
+            elif path=='/api/demo': B.start_demo()
+            elif path=='/api/demo/stop':
+                with B.lock: B.cancel_demo()
+            else: return self.respond({'error':'Not found'},404)
+            return self.respond({'ok':True,'queued':len(B.queue)})
+        except Exception as e: return self.respond({'error':str(e)},400)
+
+def main():
+    p=argparse.ArgumentParser(); p.add_argument('--port',type=int,default=8765); p.add_argument('--no-browser',action='store_true'); a=p.parse_args()
+    http=ThreadingHTTPServer(('127.0.0.1',a.port),Handler); url=f'http://127.0.0.1:{a.port}/'; print('lic-znik: '+url,flush=True)
+    B.auto_start()
+    if not a.no_browser: threading.Timer(.5,lambda:webbrowser.open(url)).start()
+    try: http.serve_forever()
+    except KeyboardInterrupt: pass
+    finally: B.disconnect(); B.running=False; http.server_close()
+if __name__=='__main__': main()
