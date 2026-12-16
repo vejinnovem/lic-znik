@@ -1,4 +1,4 @@
-# lic-znik v0.16.2
+# lic-znik v0.16.3
 
 Use physical automotive instrument clusters with driving simulators. First supported profile: BMW E90 diesel UK (mph), Arduino Leonardo + Seeed CAN-BUS Shield V2 (MCP2515, 16 MHz, CS D9, 100 kb/s). First game integration: BeamNG.drive (OutGauge + optional Lua extension). For simulator setups only; do not connect this project to an operational vehicle.
 
@@ -41,7 +41,7 @@ Smoke test after flashing: check LED off at startup, CAMLED 1/0, STATUS, CAMLED 
 
 Manual LED buttons use a dedicated local endpoint without stopping game telemetry or requiring the bench confirmation checkbox. The confirmation checkbox has been removed. All experimental CAN tests are for isolated bench clusters only. The LED status text reports queue acceptance; check the serial monitor for firmware acknowledgement.
 
-1. Update to v0.16.2 or later; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
+1. Update to v0.16.3 or later; flash firmware v0.4.2 via FLASH.bat. Connect the LED as documented above.
 2. Run CAMERA.bat once to install optional OpenCV (headless, FFmpeg backend), then restart lic-znik via START.bat. Existing simulator usage does not require OpenCV.
 3. Connect the real COM port, stop BeamNG telemetry and any demo, and wait for the serial queue to drain. Open the Discovery Lab tab.
 4. Enter the camera's RTSP URL (including credentials if needed), connect and wait for Live. With Remember RTSP locally enabled (default), the full camera address, including credentials, is stored in this browser's local storage on the local application origin. It is not uploaded to GitHub. Disable the checkbox or use Forget address to remove the stored URL. Keep the camera and lighting fixed. Prefer a low-latency substream and disable automatic exposure if possible.
@@ -64,7 +64,7 @@ Progress shows seconds per test, latest marker latency and visual candidate rate
 
 The scan runs in the local server and is not dependent on the browser tab remaining open. Keep the computer, camera, Arduino and server running. Stop sweep cancels the current test; a lost camera/serial reply, failed cleanup or low disk space stops the session. Duration is checked between trials. All completed trials have a result.json; four PNGs are stored only when at least one instrument region meets the selected threshold. Manual tests still save all images. The live gallery appends candidate rows; Load saved image results restores all saved image rows in pages. The standard history selector remains limited to the latest 200 image-bearing results. The sweep itself does not resume automatically after server restart. No firmware reflash is required if v0.4.2 is already installed.
 
-## Optical change exposure (v0.16.2)
+## Optical change exposure (v0.16.3)
 
 The optical marker now turns on before the first CAN command, with a 150 ms physical lead. The camera reader processes each decoded frame from the detected LED rising edge until the detected falling edge. The saved after.png is the frame with the greatest regional change, not the last frame. diff.png remains its ordinary absolute difference from baseline. heat.png is the cumulative change exposure: pixels changed by at least 25 intensity levels relative to baseline in any frame are retained, with a cool-to-warm colour scale based on the fraction of frames changed. Unchanged pixels and the marker are black; only marked instrument regions contribute. This detects brief visible movements even if the needle returns to its initial position, but cannot detect events missed by the camera frame rate.
 
@@ -91,3 +91,7 @@ Existing warning support includes CC24 as a substitute yellow brake symbol for A
 The web interface, diagnostics, installer, updater and public documentation are in English. Existing COM settings and custom presets are preserved. Firmware, CAN commands and telemetry field names remain unchanged.
 
 External documentation: [BeamNG User Folder](https://documentation.beamng.com/support/version/), [Arduino CLI](https://docs.arduino.cc/arduino-cli/), [mcp_can](https://github.com/coryjfowler/MCP_CAN_lib).
+
+## Discovery storage
+
+In Maintenance → Settings / Discovery storage, enter an existing absolute folder path (for example a folder synchronized by Google Drive for desktop), save and restart the server. Blank / Use default restores `%LOCALAPPDATA%\\E90Control\\discovery`. The server verifies that the folder is writable before saving the setting. The gallery reads from the active folder. Existing results are not moved or deleted; copy them manually if desired. A missing custom folder stops tests rather than silently switching to local storage. The setting is stored locally; camera URLs and other settings are not copied to the results folder.
