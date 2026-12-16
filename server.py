@@ -358,6 +358,7 @@ class Handler(BaseHTTPRequestHandler):
         u=urlparse(self.path)
         if u.path=='/api/maintenance': return self.respond(M.status())
         if u.path=='/api/discovery/state': return self.respond(LAB.snapshot())
+        if u.path=='/api/discovery/history': return self.respond({'results':LAB.history()})
         if u.path=='/api/discovery/preview' or u.path.startswith('/api/discovery/image/'):
             try:
                 if u.path.endswith('/preview'): data,kind=LAB.jpeg(),'image/jpeg'

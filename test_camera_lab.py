@@ -1,4 +1,4 @@
-import tempfile, unittest, time
+import tempfile, unittest, time, json, pathlib
 from camera_lab import CameraLab
 
 class CameraLabTests(unittest.TestCase):
@@ -8,6 +8,17 @@ class CameraLabTests(unittest.TestCase):
         self.assertEqual(CameraLab.normalize_url('rtsp'+path),'rtsp'+path)
         self.assertEqual(CameraLab.normalize_url('rtsps'+path),'rtsps'+path)
         with self.assertRaises(ValueError): CameraLab.normalize_url('http'+path)
+
+    def test_saved_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            lab=CameraLab(d)
+            for key in ('20261216-110454-96daf4c1','20261216-110500-12345678'):
+                folder=pathlib.Path(d)/key
+                folder.mkdir()
+                (folder/'result.json').write_text(json.dumps({'id':key,'state':'Done','command':'CALIBRATE'}),encoding='utf-8')
+            (pathlib.Path(d)/'not-a-test').mkdir()
+            self.assertEqual(len(lab.history()),2)
+            self.assertEqual(lab.history(1)[0]['id'],'20261216-110500-12345678')
 
     def test_command_validation(self):
         for cmd in ('CALIBRATE','RPM 2000','HIGHBEAM 1','TX 335 00 48 58'):

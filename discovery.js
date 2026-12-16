@@ -8,6 +8,11 @@
       if(/^[A-Za-z0-9 _-]{1,40}$/.test(k)&&Array.isArray(a)&&a.length===4&&a.every(Number.isFinite)&&a.every(n=>n>=0&&n<=1)&&a[2]>=.005&&a[3]>=.005&&a[0]+a[2]<=1.000001&&a[1]+a[3]<=1.000001) regions[k]=a;
     }
   } catch {}
+  const urlKey='licznik.discovery.rtsp.v1';
+  let savedTests=[], newestResult=null, historyLoaded=false;
+  try { el('Url').value=localStorage.getItem(urlKey)||''; } catch {}
+  el('Forget').onclick=()=>{try{localStorage.removeItem(urlKey);}catch{}el('Url').value='';el('Progress').textContent='Saved camera address removed.';};
+  el('Remember').onchange=()=>{if(!el('Remember').checked){try{localStorage.removeItem(urlKey);}catch{}}};
   const name=()=>el('Region').value==='custom'?el('Custom').value.trim():el('Region').value;
   function showError(e){el('Progress').textContent=e.message||String(e);notice(e.message||String(e),true);}
   async function request(path,body) {
@@ -52,7 +57,11 @@
   el('Remove').onclick=()=>{if(!working){delete regions[name()];save();}};
   el('Reset').onclick=()=>{if(!working&&confirm('Clear all marked regions?')){regions=Object.create(null);save();}};
   el('Connect').onclick=()=>perform(async()=>{
-    await request('connect',{url:el('Url').value.trim()});el('Url').value='';picture=null;lastSeq=-1;redraw();el('Progress').textContent='Connecting camera…';
+    const url=el('Url').value.trim();
+    await request('connect',{url});
+    if(el('Remember').checked){try{localStorage.setItem(urlKey,url);}catch{showError(Error('Could not remember camera address.'));}}
+    else el('Url').value='';
+    if(picture)picture.close();picture=null;lastSeq=-1;redraw();el('Progress').textContent='Connecting camera…';
   });
   el('Disconnect').onclick=()=>perform(async()=>{await request('disconnect');picture=null;lastSeq=-1;redraw();});
   async function led(cmd){
@@ -78,11 +87,47 @@
   el('Run').onclick=()=>perform(()=>run(el('Command').value.trim().toUpperCase()));
   el('Calibrate').onclick=()=>perform(()=>run('CALIBRATE'));
   el('Cancel').onclick=()=>perform(()=>request('cancel'));
+  function renderResult(result){
+    el('Result').textContent=result?JSON.stringify(result,null,2):'No result.';
+    el('Scores').replaceChildren();
+    if(result){
+      if(result.state==='Done'){
+        const kind=result.command==='CALIBRATE'?'Calibration (no test CAN command)':'Test: '+result.command;
+        el('Summary').textContent=kind+' · completed · marker latency '+result.latency_ms+' ms · LED '+result.led_off+' → '+result.led_on+' · saved '+result.id+(result.cleanup_warning?' · '+result.cleanup_warning:'')+(result.save_warning?' · '+result.save_warning:'');
+        for(const [name,score] of Object.entries(result.scores||{}).sort((a,b)=>b[1].changed_pct-a[1].changed_pct)){
+          const row=document.createElement('tr');
+          for(const value of [name,Number(score.changed_pct).toFixed(2)+'%',Number(score.mean).toFixed(2)]){
+            const cell=document.createElement('td');cell.textContent=value;row.append(cell);
+          }
+          el('Scores').append(row);
+        }
+      } else el('Summary').textContent=(result.error||result.state)+(result.cleanup_warning?' · '+result.cleanup_warning:'');
+    } else el('Summary').textContent='No saved result.';
+    for(const [id,n] of [['Before','before'],['After','after'],['Diff','diff']]){
+      const img=el(id),link=el(id+'Link');
+      if(result?.id){const url='/api/discovery/image/'+result.id+'/'+n;img.src=url;link.href=url;}
+      else {img.removeAttribute('src');link.removeAttribute('href');}
+    }
+  }
+  function showSelected(){const id=el('History').value;renderResult(id?savedTests.find(r=>r.id===id):(newestResult||savedTests[0]));}
+  async function refreshHistory(){
+    const j=await api('discovery/history');
+    const selected=el('History').value;
+    savedTests=j.results||[];
+    el('History').replaceChildren(new Option('Latest result',''));
+    for(const r of savedTests)el('History').append(new Option(r.id+' · '+r.command+' · '+r.latency_ms+' ms',r.id));
+    if(savedTests.some(r=>r.id===selected))el('History').value=selected;
+    el('HistoryCount').textContent=savedTests.length+' saved successful tests shown (latest 200). All files remain on disk.';
+    historyLoaded=true;showSelected();
+  }
+  el('History').onchange=showSelected;
+  el('RefreshHistory').onclick=()=>perform(refreshHistory);
   async function tick(){
     if(busy||!document.getElementById('discovery').classList.contains('active'))return;
     busy=true;
     try{
       const s=await api('discovery/state');working=s.busy;
+      if(!historyLoaded)await refreshHistory();
       el('Status').textContent=s.camera+(s.age_ms===null?'':' · newest frame '+s.age_ms+' ms ago');
       for(const id of ['Connect','Disconnect','Run','Calibrate','LedOn','LedOff','LedPulse','Reset','Remove'])el(id).disabled=working;
       el('Cancel').disabled=!working;
@@ -94,12 +139,9 @@
             el('Progress').textContent=s.result.state==='Done'?'Test completed':(s.result.error||s.result.state);
             if(s.result.cleanup_warning)el('Progress').textContent+=' · '+s.result.cleanup_warning;
             lastResult=signature;
-            el('Result').textContent=JSON.stringify(s.result,null,2);
-            for(const [id,n] of [['Before','before'],['After','after'],['Diff','diff']]){
-              const img=el(id),link=el(id+'Link');
-              if(s.result.id){const url='/api/discovery/image/'+s.result.id+'/'+n;img.src=url;link.href=url;}
-              else{img.removeAttribute('src');link.removeAttribute('href');}
-            }
+            newestResult=s.result;
+            if(s.result.state==='Done')await refreshHistory();
+            else showSelected();
           }
         }
       }
