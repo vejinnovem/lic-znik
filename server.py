@@ -358,9 +358,11 @@ class Handler(BaseHTTPRequestHandler):
         u=urlparse(self.path)
         if u.path=='/api/maintenance': return self.respond(M.status())
         if u.path=='/api/discovery/state': return self.respond(LAB.snapshot())
-        if u.path=='/api/discovery/history': return self.respond({'results':LAB.history()})
+        if u.path=='/api/discovery/history':
+            try: offset=max(0,int(parse_qs(u.query).get('offset',['0'])[0]))
+            except ValueError: return self.respond({'error':'Invalid offset'},400)
+            return self.respond({'results':LAB.history(offset=offset)})
         if u.path=='/api/discovery/sweep/feed':
-            from urllib.parse import parse_qs
             try: offset=max(0,int(parse_qs(u.query).get('offset',['0'])[0]))
             except ValueError: return self.respond({'error':'Invalid offset'},400)
             return self.respond(LAB.sweep_feed(offset))
