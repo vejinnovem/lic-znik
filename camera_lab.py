@@ -3,7 +3,7 @@ import json, os, pathlib, re, shutil, threading, time, uuid
 from urllib.parse import urlsplit
 
 class PeakCapture:
-    """Observe every decoded frame between optical marker edges."""
+    """Observe decoded frames and accumulate a change exposure inside marked ROIs."""
     def __init__(self, base, regions, low, threshold, start):
         self.base=base
         self.regions=regions
@@ -22,6 +22,12 @@ class PeakCapture:
         self.best_stamp=None
         self.frames=0
         self.error=None
+        import numpy as np
+        self.mask=np.zeros(base.shape[:2],dtype=np.uint8)
+        for name,box in regions.items():
+            if name!='led': CameraLab.crop(self.mask,box)[:]=1
+        CameraLab.crop(self.mask,regions['led'])[:]=0
+        self.counts=np.zeros(base.shape[:2],dtype=np.uint32)
 
     def observe(self, frame, stamp):
         import cv2
@@ -36,23 +42,17 @@ class PeakCapture:
                     self.led_on=bright
                 if self.off_requested and bright<=self.low+self.threshold/2:
                     self.fall=stamp
-                    # Include the falling-edge frame in the comparison.
+                    return
+                # One full image difference per decoded frame; use the same
+                # threshold as the original changed-pixel detector.
+                d=cv2.absdiff(self.base,frame).max(axis=2)
+                d[self.mask==0]=0
+                self.counts+=(d>=25)
                 scores={}
                 for name,box in self.regions.items():
                     if name=='led': continue
-                    a=CameraLab.crop(self.base,box)
-                    b=CameraLab.crop(frame,box)
-                    d=cv2.absdiff(a,b).max(axis=2)
-                    # Mask LED even when another region overlaps it.
-                    h,w=frame.shape[:2]
-                    lx,ly,lw,lh=self.regions['led']
-                    x,y,_,_=box
-                    x0,y0=int(x*w),int(y*h)
-                    x1=max(0,int(lx*w)-x0);y1=max(0,int(ly*h)-y0)
-                    x2=min(d.shape[1],round((lx+lw)*w)-x0)
-                    y2=min(d.shape[0],round((ly+lh)*h)-y0)
-                    if x2>x1 and y2>y1: d[y1:y2,x1:x2]=0
-                    scores[name]=dict(mean=round(float(d.mean()),2),changed_pct=round(float((d>=25).mean()*100),2))
+                    roi=CameraLab.crop(d,box)
+                    scores[name]=dict(mean=round(float(roi.mean()),2),changed_pct=round(float((roi>=25).mean()*100),2))
                     previous=self.region_peaks.get(name,0)
                     self.region_peaks[name]=max(previous,scores[name]['changed_pct'])
                 key=(max((v['changed_pct'] for v in scores.values()),default=0),
@@ -79,9 +79,21 @@ class PeakCapture:
             if self.error: raise ValueError(self.error)
             if self.best is None or self.rise is None or self.fall is None:
                 raise ValueError('Incomplete optical capture.')
+            import cv2
+            import numpy as np
+            exposure={}
+            for name,box in self.regions.items():
+                if name=='led': continue
+                roi=CameraLab.crop(self.counts,box)
+                exposure[name]=round(float((roi>0).mean()*100),2)
+            # Fixed frequency scale with square-root emphasis for brief events.
+            # A pixel seen changing only once is still visible; unchanged stays black.
+            level=np.where(self.counts>0,64+191*np.sqrt(self.counts/max(1,self.frames)),0).astype(np.uint8)
+            heat=cv2.applyColorMap(level,cv2.COLORMAP_TURBO)
+            heat[self.counts==0]=0
             return (self.best,self.best_scores,self.region_peaks,self.frames,
                     round((self.rise-self.start)*1000), self.led_on,
-                    round((self.best_stamp-self.rise)*1000))
+                    round((self.best_stamp-self.rise)*1000), exposure,heat)
 
 class CameraLab:
     def __init__(self, root):
@@ -422,6 +434,9 @@ class CameraLab:
             # The physical LED starts before the first TX. The reader scores
             # each frame continuously, even while the serial thread waits.
             bridge.lab_exchange('CAMLED PULSE 12000',self.cancel)
+            # Optical lead: allow the camera at least a frame to see the LED
+            # before the cluster can react (without waiting for network latency).
+            if self.cancel.wait(.15): raise ValueError('Cancelled.')
             if cmd!='CALIBRATE':
                 self.stage('Sending test command / observing all frames')
                 sent=True
@@ -456,7 +471,7 @@ class CameraLab:
                     if g!=self.generation or self.state!='Live' or time.monotonic()-self.when>3:
                         raise ValueError('Camera disconnected or stalled.')
                 self.cancel.wait(.01)
-            after,scores,region_peaks,frames,lag,bright,peak_offset=capture.result()
+            after,scores,region_peaks,frames,lag,bright,peak_offset,exposure,heat=capture.result()
             with self.lock: self.capture=None
             self.stage('Saving peak reaction')
             diff=cv2.absdiff(base,after).max(axis=2)
@@ -467,14 +482,15 @@ class CameraLab:
             folder=self.root/key
             folder.mkdir(parents=True)
             peak=max((d['changed_pct'] for d in scores.values()),default=0)
-            images_saved=session is None or peak>=minimum
+            exposure_peak=max(exposure.values(),default=0)
+            images_saved=session is None or max(peak,exposure_peak)>=minimum
             if images_saved:
-                for name,img in [('before',base),('after',after),('diff',diff)]:
+                for name,img in [('before',base),('after',after),('diff',diff),('heat',heat)]:
                     ok,buf=cv2.imencode('.png',img)
                     if not ok: raise ValueError('Image encoding failed.')
                     (folder/(name+'.png')).write_bytes(buf.tobytes())
             result=dict(state='Done',id=key,command=cmd,reply=reply,latency_ms=lag,led_off=round(low,1),led_on=round(bright,1),scores=scores,rois=regions,settle_ms=settle,threshold=threshold)
-            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-peak',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks)
+            result.update(session=session,images_saved=images_saved,peak_changed_pct=peak,minimum_pct=minimum,repeat_ms=repeat,baseline_ms=baseline,base_tx=fields.get('BASE_TX'),capture_mode='optical-window-exposure',frames_analyzed=frames,peak_offset_ms=peak_offset,region_peaks_pct=region_peaks,region_exposure_pct=exposure,exposure_changed_pct=exposure_peak,heat_saved=images_saved)
             (folder/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         except Exception as e:
             result=dict(state='Error',error=str(e),command=cmd)
@@ -524,6 +540,6 @@ class CameraLab:
         return rows
 
     def image(self,key,name):
-        if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or name not in ('before','after','diff'):
+        if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}',key) or name not in ('before','after','diff','heat'):
             raise ValueError('Invalid image.')
         return (self.root/key/(name+'.png')).read_bytes()
