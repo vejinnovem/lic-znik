@@ -1,6 +1,6 @@
 """Update from an immutable main-branch snapshot; preserve local config and back up changed files."""
 import argparse, hashlib, io, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request, zipfile
-ROOT=pathlib.Path(__file__).resolve().parent
+ROOT=pathlib.Path(__file__).resolve().parent.parent
 REPO='vejinnovem/lic-znik'
 API='https://api.github.com/repos/'+REPO
 CONFIG=pathlib.Path(os.environ.get('LOCALAPPDATA') or pathlib.Path.home()/'.config')/'E90Control'
@@ -42,7 +42,7 @@ def verified_files(raw,tree_doc):
             data=z.read(i); actual=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
             if actual!=entries[name]: raise ValueError('Git SHA mismatch: '+name)
             result[name]=data
-    if result.keys()!=entries.keys() or not {'VERSION','server.py','START.bat','updater.py'}.issubset(result): raise ValueError('Incomplete update.')
+    if result.keys()!=entries.keys() or not {'VERSION','python/server.py','START.bat','python/updater.py','web/index.html'}.issubset(result): raise ValueError('Incomplete update.')
     return result
 
 def ensure_stopped(port=8765):

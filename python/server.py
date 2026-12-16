@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from beamng import OutGauge, ABS_CC_ID
 from profiles import DEFAULT_PROFILE, PROFILES
 
-ROOT = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONFIG = pathlib.Path(os.environ.get('LOCALAPPDATA') or pathlib.Path.home() / '.config') / 'E90Control' / 'settings.json'
 
 DEFAULT_DISCOVERY_ROOT = CONFIG.parent / 'discovery'
@@ -445,7 +445,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({'ports':ports,'driver':serial is not None,'settings':B.settings.copy()})
         name={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/discovery.js':'discovery.js'}.get(u.path)
         if not name: return self.respond({'error':'Not found'},404)
-        data=(ROOT/name).read_bytes(); self.send_response(200); self.send_header('Content-Type',{'index.html':'text/html','app.js':'application/javascript','discovery.js':'application/javascript','style.css':'text/css'}[name]+'; charset=utf-8'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data)
+        data=(ROOT/'web'/name).read_bytes(); self.send_response(200); self.send_header('Content-Type',{'index.html':'text/html','app.js':'application/javascript','discovery.js':'application/javascript','style.css':'text/css'}[name]+'; charset=utf-8'); self.send_header('Content-Length',str(len(data))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(data)
     def do_POST(self):
         if not self.allowed() or (self.headers.get('Origin') and self.headers['Origin'] not in ('http://'+self.headers['Host'],)):
             return self.respond({'error':'Local only'},403)

@@ -122,7 +122,7 @@
     const elapsed=sw.elapsed_s||0;
     const remaining=sw.state==='Running'&&sw.completed?Math.min(Math.max(0,sw.hours*3600-elapsed),Math.max(0,(sw.total-sw.completed)*elapsed/sw.completed)):null;
     el('SweepStatus').textContent=sw.state+' · '+(sw.mode||'cold')+' · '+sw.completed+'/'+sw.total+' · '+sw.hits+' visual candidates · '+Math.round(elapsed/60)+' min elapsed'+(remaining===null?'':' · estimated '+Math.ceil(remaining/60)+' min remaining')+(sw.current?' · '+sw.current:sw.failed_command?' · failed: '+sw.failed_command:'');
-    el('Assessment').textContent=(sw.profile_verified?'E90 background verified. ':sw.quiet_verified?'Background CAN verified quiet. ':'Background verification pending. ')+('control '+(sw.control_completed||0)+'/'+(sw.control_total||0)+'; candidates '+(sw.control_hits||0)+'; max '+(sw.control_max_pct||0)+'%. Raw '+(sw.raw_completed||0)+'. ')+(sw.can_warning?'CAN: '+sw.can_warning+'. ':'')+(sw.health_stop?sw.health_stop+' ':'')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
+    el('Assessment').textContent=(sw.profile_verified?'E90 background verified. ':sw.quiet_verified?'Background CAN verified quiet. ':'Background verification pending. ')+('control '+(sw.control_completed||0)+'/'+(sw.control_total||0)+'; candidates '+(sw.control_hits||0)+'; max '+(sw.control_max_pct||0)+'%. Raw '+(sw.raw_completed||0)+'. ')+(sw.can_warning?'CAN: '+sw.can_warning+'. ':'')+(sw.rx_overflow_seen?'RX buffer overflow flagged (possibly latched); received-frame log may be incomplete. ':'')+(sw.health_stop?sw.health_stop+' ':'')+(sw.seconds_per_test==null?'':sw.seconds_per_test+' s/test · '+sw.hit_pct+'% visual candidates · marker '+sw.latency_ms+' ms. ')+(sw.assessment||'');
     if(galleryOffset<sw.hits){
       const f=await api('discovery/sweep/feed?offset='+galleryOffset);
       if(f.session===gallerySession){for(const r of f.results)addGallery(r);galleryOffset+=f.results.length;}
@@ -195,7 +195,7 @@
       for(const id of ['Connect','Disconnect','Run','Calibrate','LedOn','LedOff','LedPulse','Reset','Remove'])el(id).disabled=working;
       el('Cancel').disabled=!working;
       el('Quiet').disabled=working;el('Reference').disabled=working||!state.connected;
-      el('CanMode').textContent=state.connected?('Firmware: BASE_TX='+ (state.status?.BASE_TX??'?')+' · '+(state.status?.BASE_TX==='0'?'built-in CAN stopped':state.status?.BASE_TX==='1'?'background CAN active':'awaiting status')+' · TX_OK='+ (state.status?.TX_OK??'?')):'Arduino not connected';
+      el('CanMode').textContent=state.connected?('Firmware: BASE_TX='+ (state.status?.BASE_TX??'?')+' · '+(state.status?.BASE_TX==='0'?'built-in CAN stopped':state.status?.BASE_TX==='1'?'background CAN active':'awaiting status')+' · TX_OK='+ (state.status?.TX_OK??'?')+' · EFLG='+ (state.status?.EFLG??'?')):'Arduino not connected';
       el('Mode').disabled=working;el('Controls').disabled=working;el('Sweep').disabled=working;el('SweepStop').disabled=!working||s.sweep?.state!=='Running';el('GallerySaved').disabled=working;
       await updateSweep(s.sweep);
       if(s.result){

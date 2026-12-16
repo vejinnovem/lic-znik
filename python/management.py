@@ -3,7 +3,7 @@ import hashlib, json, os, pathlib, secrets, threading
 import setup_tool
 import updater
 
-ROOT = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATE = os.environ.get('LICZNIK_MAINTENANCE_FILE')
 STATE = pathlib.Path(STATE) if STATE else None
 INSTANCE = secrets.token_hex(16)
@@ -34,7 +34,7 @@ def beamng_status(folder=None):
     if valid:
         state = 'not installed'
         if dest.is_file():
-            state = 'installed' if dest.read_bytes() == (ROOT/'e90control.lua').read_bytes() else 'update available'
+            state = 'installed' if dest.read_bytes() == (ROOT/'lua'/'e90control.lua').read_bytes() else 'update available'
     return dict(folder=str(folder), state=state, valid=valid)
 
 

@@ -1,7 +1,7 @@
 """Supervise the local server. Restart the child without opening another tab."""
 import argparse, json, os, pathlib, subprocess, sys, tempfile
 
-ROOT=pathlib.Path(__file__).resolve().parent
+ROOT=pathlib.Path(__file__).resolve().parent.parent
 RESTART=75
 UPDATE=76
 
@@ -17,7 +17,7 @@ def main():
         env=dict(os.environ,LICZNIK_MAINTENANCE_FILE=str(state))
         no_browser=a.no_browser
         while True:
-            args=[sys.executable,str(ROOT/'server.py'),'--port',str(a.port)]
+            args=[sys.executable,str(ROOT/'python'/'server.py'),'--port',str(a.port)]
             if no_browser: args.append('--no-browser')
             try: rc=subprocess.call(args,cwd=ROOT,env=env)
             except KeyboardInterrupt: return 0
@@ -26,10 +26,10 @@ def main():
             result={'operation':'update' if rc==UPDATE else 'restart','ok':True,'message':'Server restarted.'}
             if rc==UPDATE:
                 try:
-                    r=subprocess.run([sys.executable,str(ROOT/'updater.py'),'--port',str(a.port)],cwd=ROOT,capture_output=True,text=True,errors='replace',timeout=180)
+                    r=subprocess.run([sys.executable,str(ROOT/'python'/'updater.py'),'--port',str(a.port)],cwd=ROOT,capture_output=True,text=True,errors='replace',timeout=180)
                     result.update(ok=r.returncode==0,message=(r.stdout+'\n'+r.stderr).strip()[-6000:] or 'Update process finished.')
                     if r.returncode==0:
-                        mod=subprocess.run([sys.executable,str(ROOT/'setup_tool.py'),'beamng','--auto'],cwd=ROOT,capture_output=True,text=True,errors='replace',timeout=30)
+                        mod=subprocess.run([sys.executable,str(ROOT/'python'/'setup_tool.py'),'beamng','--auto'],cwd=ROOT,capture_output=True,text=True,errors='replace',timeout=30)
                         result['message']+='\n'+(mod.stdout+mod.stderr).strip()[-2000:]
                         if mod.returncode: result['message']+='\nBeamNG module installation failed; use the web installer.'
                 except Exception as e: result.update(ok=False,message='Update failed: '+str(e))

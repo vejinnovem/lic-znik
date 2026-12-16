@@ -9,5 +9,5 @@ if errorlevel 1 (
   echo winget install --id ArduinoSA.CLI --exact
 )
 %PY% -c "import serial" >nul 2>nul || %PY% -m pip install pyserial
-%PY% setup_tool.py flash
+%PY% python\setup_tool.py flash
 pause

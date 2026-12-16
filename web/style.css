@@ -23,5 +23,7 @@ header,.topline,nav{padding-left:16px;padding-right:16px}
 .discPreview{max-width:none}
 .discLogCard{display:flex;flex-direction:column;min-width:0;min-height:0}
 #discLog{flex:1;min-height:260px;max-height:70vh;overflow:auto;background:#0d1014;border:1px solid var(--line);border-radius:6px;padding:8px;font:12px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px}
-.discControls{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
+.discControls{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:stretch}
+.discControls>.card{min-width:0}
+.discTop>div{min-width:0}
 @media(max-width:950px){.discTop,.discControls{grid-template-columns:1fr}#discLog{height:300px;flex:auto}}

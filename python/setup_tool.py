@@ -1,8 +1,15 @@
 """Install the BeamNG protocol into the active user folder, or flash a selected Leonardo."""
 import argparse, os, pathlib, re, shutil, socket, subprocess, sys, json, time
 from profiles import PROFILES, DEFAULT_PROFILE
-ROOT = pathlib.Path(__file__).resolve().parent
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONFIG = pathlib.Path(os.environ.get('LOCALAPPDATA') or pathlib.Path.home()/'.config')/'E90Control'
+
+def confirm(prompt):
+    while True:
+        answer=input(prompt+' [y/N]: ').strip().lower()
+        if answer in ('y','yes'): return True
+        if answer in ('','n','no'): return False
+        print('Please enter y or n.')
 
 def beamng_folder(base=None):
     base = pathlib.Path(base or pathlib.Path(os.environ.get('LOCALAPPDATA', str(pathlib.Path.home()/'.local/share')))/'BeamNG')
@@ -27,7 +34,7 @@ def install_beamng(folder):
     if not folder.is_dir() or not (folder/'mods').is_dir() and not (folder/'settings').is_dir():
         raise ValueError('No active User Folder with a mods or settings directory found. Select the folder in the BeamNG launcher.')
     dest=folder/'mods/unpacked/e90control/lua/vehicle/protocols/e90control.lua'
-    data=(ROOT/'e90control.lua').read_bytes()
+    data=(ROOT/'lua'/'e90control.lua').read_bytes()
     if dest.exists() and dest.read_bytes()==data: return dest,False
     if dest.exists():
         backup=CONFIG/'backups'/f'e90control-{time.time_ns()}.lua'; backup.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(dest,backup)
@@ -52,7 +59,7 @@ def flash(port):
     ensure_stopped()
     try: cli=cli_path()
     except ValueError:
-        if not shutil.which('winget') or input('Arduino CLI is missing. Install via winget? Type YES: ')!='YES': raise
+        if not shutil.which('winget') or not confirm('Arduino CLI is missing. Install via winget?'): raise
         subprocess.run(['winget','install','--id','ArduinoSA.CLI','--exact'],check=True)
         cli=cli_path()
     profile=PROFILES[DEFAULT_PROFILE]; fqbn=profile['fqbn']
@@ -64,7 +71,8 @@ def flash(port):
         except (OSError,ValueError): port=''
         port=input(f'Arduino Leonardo port [{port or "none"}]: ').strip() or port
     if port not in ports or not re.fullmatch(r'COM[1-9][0-9]*',port,re.I): raise ValueError('Select an available Leonardo COM port.')
-    if input(f'Flash E90 firmware v0.4.3 to Leonardo {port} ({ports[port]})? Type YES: ')!='YES': return
+    if not confirm(f'Flash E90 firmware v0.4.3 to Leonardo {port} ({ports[port]})?'):
+        print('Flash cancelled.'); return
     def run(*args): subprocess.run([cli,*args],check=True)
     run('core','update-index'); run('core','install','arduino:avr'); run('lib','update-index'); run('lib','install','mcp_can@1.5.1')
     sketch=ROOT/profile['firmware']

@@ -21,6 +21,6 @@ if errorlevel 1 (
     echo pyserial installation failed. MOCK mode remains available.
   )
 )
-%PY% setup_tool.py beamng --auto
-%PY% launcher.py
+%PY% python\setup_tool.py beamng --auto
+%PY% python\launcher.py
 pause
