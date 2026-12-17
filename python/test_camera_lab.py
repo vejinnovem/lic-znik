@@ -110,6 +110,25 @@ class CameraLabTests(unittest.TestCase):
         self.assertEqual(CameraLab.command('TX 130 45 40 21 8F E2',cold=True),'TX 130 45 40 21 8F E2')
         self.assertEqual(CameraLab.command('TX 001'),'TX 001')
 
+    def test_targeted_payloads_and_ranges(self):
+        self.assertEqual(len(CameraLab.expand_patterns(['WALK'])),576)
+        self.assertEqual(len(CameraLab.expand_patterns(['WALK 3'])),48)
+        self.assertIn('00 04 00',CameraLab.expand_patterns(['WALK 3']))
+        self.assertIn('FF FB FF',CameraLab.expand_patterns(['WALK 3']))
+        scan=CameraLab.expand_patterns(['BYTE 5 1'])
+        self.assertEqual(len(scan),256)
+        self.assertIn('45 00 00 00 00',scan)
+        with self.assertRaises(ValueError): CameraLab.expand_patterns(['BYTE 3 4'])
+        data=dict(mode='cold',ranges='12E-131,130,21A-21B',patterns=['00','FF','55'])
+        plan=CameraLab.sweep_plan(data)
+        self.assertEqual(len(plan),18)
+        blocks=CameraLab.rapid_groups(plan,2,align_ids=True)
+        self.assertEqual(len(blocks),12)
+        self.assertTrue(all(len({c.split()[1] for c in block})==1 for block in blocks))
+        self.assertEqual(CameraLab.sweep_ids(data),[0x12E,0x12F,0x130,0x131,0x21A,0x21B])
+        with self.assertRaises(ValueError): CameraLab.sweep_ids(dict(ranges='6FF-700'))
+        with self.assertRaises(ValueError): CameraLab.sweep_ids(dict(ranges='131-12E'))
+
     def test_profile_modes(self):
         plan={'first':'21A','last':'21B','patterns':['00']}
         self.assertEqual(CameraLab.sweep_plan(dict(plan,mode='profile')),['TX 21B 00'])
