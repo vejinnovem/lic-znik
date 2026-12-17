@@ -467,11 +467,32 @@ class CameraLab:
         if not isinstance(patterns,list) or not 1<=len(patterns)<=32:
             raise ValueError('Enter 1–32 payload templates.')
         expanded=[]
+        seen=set()
         for pattern in patterns:
             if not isinstance(pattern,str): raise ValueError('Invalid payload.')
             p=' '.join(pattern.upper().split())
             m=re.fullmatch(r'([0-9A-F]{2})([+*])',p)
-            if p=='EMPTY':
+            walk=re.fullmatch(r'WALK(?: ([1-8]))?',p)
+            byte_scan=re.fullmatch(r'BYTE ([1-8]) ([1-8])',p)
+            if walk:
+                lengths=[int(walk.group(1))] if walk.group(1) else range(1,9)
+                values=[]
+                for n in lengths:
+                    for pos in range(n):
+                        for bit in range(8):
+                            for fill in (0,255):
+                                raw=[fill]*n
+                                raw[pos]^=1<<bit
+                                values.append(' '.join(f'{v:02X}' for v in raw))
+            elif byte_scan:
+                n,pos=map(int,byte_scan.groups())
+                if pos>n: raise ValueError('BYTE position must be within its DLC.')
+                values=[]
+                for v in range(256):
+                    raw=[0]*n
+                    raw[pos-1]=v
+                    values.append(' '.join(f'{x:02X}' for x in raw))
+            elif p=='EMPTY':
                 values=['']
             elif m:
                 byte,op=m.groups()
@@ -479,11 +500,33 @@ class CameraLab:
             elif re.fullmatch(r'[0-9A-F]{2}( [0-9A-F]{2}){0,7}',p):
                 values=[p]
             else:
-                raise ValueError('Use EMPTY, XX*, XX+ or 1–8 literal hex bytes.')
+                raise ValueError('Use EMPTY, XX*, XX+, WALK [DLC], BYTE DLC position, or literal hex bytes.')
             for value in values:
-                if value not in expanded: expanded.append(value)
+                if value not in seen:
+                    expanded.append(value); seen.add(value)
+                    if len(expanded)>4096: raise ValueError('Maximum 4096 unique payloads per ID.')
         # Interleave DLCs, rather than testing all templates of one kind first.
         return sorted(expanded,key=lambda x:len(x.split()))
+
+    @staticmethod
+    def sweep_ids(data):
+        ranges=data.get('ranges','')
+        if not isinstance(ranges,str) or len(ranges)>512: raise ValueError('Invalid ID ranges.')
+        if ranges.strip():
+            parts=re.split(r'[\s,;]+',ranges.strip())
+        else:
+            first,last=data.get('first'),data.get('last')
+            if not isinstance(first,str) or not isinstance(last,str): raise ValueError('Enter hexadecimal start/end IDs.')
+            parts=[first+'-'+last]
+        ids=set()
+        for part in parts:
+            m=re.fullmatch(r'([0-9A-Fa-f]{1,3})(?:-([0-9A-Fa-f]{1,3}))?',part)
+            if not m: raise ValueError('Use hexadecimal IDs or ranges, e.g. 12E-131,21A-21B.')
+            first=int(m.group(1),16)
+            last=int(m.group(2) or m.group(1),16)
+            if not 0<=first<=last<=0x6FF: raise ValueError('Use IDs 000–6FF.')
+            ids.update(range(first,last+1))
+        return sorted(ids)
 
     @classmethod
     def sweep_plan(cls, data):
@@ -492,25 +535,25 @@ class CameraLab:
         controls=data.get('controls',3)
         if type(controls) is not int or not 1<=controls<=100: raise ValueError('Use 1–100 control trials.')
         if mode.startswith('control-'): return ['CALIBRATE']*controls
-        first,last=data.get('first'),data.get('last')
-        patterns=data.get('patterns')
-        if not isinstance(first,str) or not isinstance(last,str) or not re.fullmatch(r'[0-9A-Fa-f]{1,3}',first) or not re.fullmatch(r'[0-9A-Fa-f]{1,3}',last):
-            raise ValueError('Enter hexadecimal start/end IDs.')
-        first,last=int(first,16),int(last,16)
-        if not 0<=first<=last<=0x6FF: raise ValueError('Use IDs 000–6FF.')
-        clean=cls.expand_patterns(patterns)
+        clean=cls.expand_patterns(data.get('patterns'))
+        ids=[fid for fid in cls.sweep_ids(data) if mode!='profile' or fid not in cls.PROFILE_IDS]
+        if len(ids)*len(clean)>500000: raise ValueError('Plan exceeds 500000 commands; narrow the ID ranges or payloads.')
         commands=[]
-        for fid in range(first,last+1):
-            if mode=='profile' and fid in cls.PROFILE_IDS: continue
+        for fid in ids:
             for payload in clean:
                 commands.append(cls.command(('TX %03X'%fid+(' '+payload if payload else '')),cold=mode=='cold'))
         if not commands: raise ValueError('No eligible CAN IDs in range.')
         return commands
 
     @staticmethod
-    def rapid_groups(commands, size):
+    def rapid_groups(commands, size, align_ids=False):
         if type(size) is not int or not 2<=size<=32: raise ValueError('Rapid block: 2–32 frames.')
-        return [commands[i:i+size] for i in range(0,len(commands),size)]
+        if not align_ids: return [commands[i:i+size] for i in range(0,len(commands),size)]
+        groups=[]
+        for command in commands:
+            if not groups or len(groups[-1])>=size or groups[-1][0].split()[1]!=command.split()[1]: groups.append([])
+            groups[-1].append(command)
+        return groups
 
     def start_sweep(self, bridge, data):
         import cv2
@@ -533,20 +576,21 @@ class CameraLab:
         if mode.startswith('control-'): rapid=False; pulse_mode=False
         planned_raw=0 if mode.startswith('control-') else len(commands)
         payloads=[] if mode.startswith('control-') else self.expand_patterns(data.get('patterns'))
-        if rapid: commands=self.rapid_groups(commands,block_size)
+        targeted=bool(data.get('ranges','').strip()) if not mode.startswith('control-') else False
+        if rapid: commands=self.rapid_groups(commands,block_size,align_ids=targeted)
         if not mode.startswith('control-'): commands=['CALIBRATE']*controls+commands
         profile=mode in ('profile','control-profile')
         settle=data.get('settle_ms',1000)
         threshold=data.get('threshold',20)
         minimum=data.get('minimum_pct',1.0)
-        hours=data.get('hours',4)
+        hours=data.get('hours',24)
         repeat=data.get('repeat_ms',0)
         baseline=data.get('baseline_ms',500)
         quiet=data.get('quiet_s',5)
         if type(baseline) is not int or not 100<=baseline<=5000 or type(quiet) is not int or not 0<=quiet<=180: raise ValueError('Invalid baseline or quiet wait.')
         if type(settle) is not int or not 0<=settle<=5000 or type(threshold) is not int or not 3<=threshold<=150:
             raise ValueError('Invalid settle time or LED threshold.')
-        if type(minimum) not in (int,float) or not .01<=minimum<=100 or type(hours) not in (int,float) or not .01<=hours<=24:
+        if type(minimum) not in (int,float) or not .01<=minimum<=100 or type(hours) not in (int,float) or not (hours==0 or .01<=hours<=24):
             raise ValueError('Invalid change threshold or time limit.')
         if type(repeat) is not int or not (repeat==0 or 100<=repeat<=1000): raise ValueError('Repeat: 0 or 100–1000 ms.')
         with bridge.lock:
@@ -560,7 +604,7 @@ class CameraLab:
                 self.busy=True
                 self.cancel.clear()
                 self.sweep_hits=[]
-                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,payload_count=len(payloads),payload_dlcs=sorted({len(p.split()) for p in payloads}),raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,saved_image_bytes=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
+                self.sweep=dict(id=uuid.uuid4().hex,state='Running',total=len(commands),completed=0,hits=0,current='',minimum_pct=minimum,hours=hours,quiet_verified=False,baseline_ms=baseline,quiet_s=quiet,latency_ms=None,assessment='Waiting for observations',mode=mode,background='profile' if profile else 'cold',control_total=controls,control_completed=0,control_hits=0,control_max_pct=0.0,raw_completed=0,raw_hits=0,strict_controls=strict_controls,control_warning='',control_region_max={},rapid=rapid,block_size=block_size,gap_ms=gap_ms,planned_raw_frames=planned_raw,selected_ranges=data.get('ranges',''),targeted=targeted,payload_count=len(payloads),payload_dlcs=sorted({len(p.split()) for p in payloads}),raw_frames_attempted=0,raw_frames_ok=0,raw_frames_failed=0,saved_image_bytes=0,current_tx_attempted=0,current_tx_ok=0,current_tx_failed=0,current_tx_total=0,pulse_mode=pulse_mode,consecutive_tx_errors=0,tx_error_limit=8)
                 self.result={'state':'Running','stage':'Preparing sweep'}
                 g=self.generation
         threading.Thread(target=self.run_sweep,args=(bridge,commands,regions,settle,threshold,g,minimum,hours,repeat,baseline,quiet),daemon=True).start()
@@ -658,7 +702,7 @@ class CameraLab:
                     raise ValueError('CAN preflight: '+warning+'; use CANRESET and verify wiring/profile.')
             for cmd in commands:
                 if self.cancel.is_set(): final='Cancelled';break
-                if time.monotonic()-started>=hours*3600: final='Time limit reached';break
+                if hours and time.monotonic()-started>=hours*3600: final='Time limit reached';break
                 self.ensure_storage()
                 if shutil.disk_usage(self.root).free<512*1024*1024:
                     final='Stopped: less than 512 MiB free disk space';break
